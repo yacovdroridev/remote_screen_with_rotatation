@@ -1,8 +1,21 @@
 name: Build & Publish Release
 
+# release:published does not fire when a GitHub App creates the release.
+# workflow_dispatch is the reliable path for Cursor/agents to publish APT.
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build/publish (e.g. v2.3.1)'
+        required: true
+        type: string
+  # App tokens cannot call workflow_dispatch (403). Tag pushes from the
+  # installation *do* evaluate workflows on the tagged commit.
+  push:
+    tags:
+      - 'v*.*.*'
 
 permissions:
   contents: write   # upload release assets + push formula/apt updates
@@ -15,9 +28,13 @@ jobs:
   linux:
     name: Linux (.deb + APT repo)
     runs-on: ubuntu-22.04
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - uses: actions/setup-go@v5
         with:
@@ -33,7 +50,7 @@ jobs:
 
       - name: Patch version
         run: |
-          VER="${GITHUB_REF_NAME#v}"
+          VER="${RELEASE_TAG#v}"
           sed -i "s/^VERSION=.*/VERSION=\"${VER}\"/" build_deb.sh
 
       - name: Build .deb
@@ -42,6 +59,7 @@ jobs:
       - name: Upload assets to release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           files: |
             remote-viewer_*.deb
             dist/remote_viewer
@@ -58,9 +76,13 @@ jobs:
   windows:
     name: Windows (NSIS installer + WinGet)
     runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - uses: actions/setup-go@v5
         with:
@@ -81,7 +103,7 @@ jobs:
       - name: Patch version and build installer
         shell: bash
         run: |
-          VER="${GITHUB_REF_NAME#v}"
+          VER="${RELEASE_TAG#v}"
           sed -i "s/!define APP_VERSION.*/!define APP_VERSION \"${VER}\"/" installer.nsi
           makensis installer.nsi
           mv AntigravityRemoteViewer-Setup.exe "AntigravityRemoteViewer-v${VER}-Setup.exe"
@@ -89,6 +111,7 @@ jobs:
       - name: Upload assets to release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           files: |
             AntigravityRemoteViewer-v*-Setup.exe
             remote_viewer.exe
@@ -111,9 +134,13 @@ jobs:
   macos:
     name: macOS (binary + Homebrew formula)
     runs-on: macos-latest
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - uses: actions/setup-go@v5
         with:
@@ -137,6 +164,7 @@ jobs:
       - name: Upload binary to release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           files: remote_viewer_macos
 
       # Commit an updated Homebrew formula to main so that
@@ -151,7 +179,7 @@ jobs:
       - name: Update Homebrew formula
         env:
           SHA256: ${{ steps.sha.outputs.hash }}
-          TAG:    ${{ github.ref_name }}
+          TAG:    ${{ env.RELEASE_TAG }}
         working-directory: main-branch
         run: |
           VER="${TAG#v}"
