@@ -1146,6 +1146,23 @@
             }
         }
 
+        // Prefer the viewer's chosen mode when SSH and Direct are both open.
+        function syncConnectionTypeFromStatus(data) {
+            const sshUp = !!data.connected;
+            const directUp = !!data.direct_connected;
+            if (sshUp && directUp) {
+                if (connectionType !== 'direct') {
+                    connectionType = 'ssh';
+                }
+                return;
+            }
+            if (directUp) {
+                connectionType = 'direct';
+            } else if (sshUp) {
+                connectionType = 'ssh';
+            }
+        }
+
         connTypeSshBtn.addEventListener('click', () => toggleConnectionType('ssh'));
         connTypeDirectBtn.addEventListener('click', () => toggleConnectionType('direct'));
 
@@ -1857,11 +1874,7 @@
                     document.getElementById('status-val').style.color = 'var(--accent-secondary)';
                     frameRetryDelayMs = 100;
                     
-                    if (data.direct_connected) {
-                        connectionType = 'direct';
-                    } else if (data.connected) {
-                        connectionType = 'ssh';
-                    }
+                    syncConnectionTypeFromStatus(data);
                     
                     setTimeout(() => {
                         overlay.style.opacity = '0';
@@ -1886,7 +1899,7 @@
                     applyScaling();
                     fetchNextFrame();
 
-                    if (data.connected) {
+                    if (connectionType === 'ssh' && data.connected) {
                         startReconnectPoll();
                     }
                 })
@@ -2738,11 +2751,7 @@
                 .then(data => {
                     isOwner = data.is_owner;
                     const isConnected = data.connected || data.direct_connected;
-                    if (data.direct_connected) {
-                        connectionType = 'direct';
-                    } else if (data.connected) {
-                        connectionType = 'ssh';
-                    }
+                    syncConnectionTypeFromStatus(data);
                     
                     if (isConnected) {
                         if (isOwner || data.approved) {
