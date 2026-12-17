@@ -1836,7 +1836,7 @@
                             wasReconnecting = false;
                             hideReconnectOverlay();
                         }
-                        // fall through to normal stream setup (sets connectionType=direct)
+                        // fall through to normal stream setup
                     } else if (data.reconnecting && !data.connected) {
                         // Finish portal→viewer handoff, then wait on reconnect overlay.
                         step3.className = 'progress-step done';
