@@ -353,7 +353,13 @@ def _mark_frame(jpeg_bytes, w, h):
         capture_redeploy_attempts = 0
 
 
-def start_remote_capture(client=None, *, only_if_generation=None, reset_redeploy_budget=False):
+def start_remote_capture(
+    client=None,
+    *,
+    only_if_generation=None,
+    reset_redeploy_budget=False,
+    count_as_redeploy_attempt=False,
+):
     """
     Deploy (or redeploy) the remote capture agent without clearing capture_running.
     MJPEG /stream clients stay up across redeploys.
@@ -361,6 +367,7 @@ def start_remote_capture(client=None, *, only_if_generation=None, reset_redeploy
     only_if_generation: if set, no-op unless capture_generation still matches
     (prevents a stale EOF redeploy from killing a newer settings/session capture).
     reset_redeploy_budget: True for user-driven connect/settings; False for EOF recovery.
+    count_as_redeploy_attempt: EOF recovery path — increments attempt budget under the lock.
     """
     global capture_thread, capture_channel, capture_generation, stream_healthy
     global capture_redeploy_attempts, capture_healthy_frame_streak
@@ -375,6 +382,20 @@ def start_remote_capture(client=None, *, only_if_generation=None, reset_redeploy
             return False
         if only_if_generation is not None and not capture_running.is_set():
             return False
+
+        if count_as_redeploy_attempt:
+            if capture_redeploy_attempts >= CAPTURE_REDEPLOY_MAX:
+                stream_healthy = False
+                print(
+                    f"[SSH Reader] Capture EOF; redeploy limit ({CAPTURE_REDEPLOY_MAX}) reached. "
+                    "UI will show stream_healthy=false."
+                )
+                return False
+            capture_redeploy_attempts += 1
+            print(
+                f"[SSH Reader] Capture EOF; redeploying "
+                f"({capture_redeploy_attempts}/{CAPTURE_REDEPLOY_MAX})..."
+            )
 
         print(
             f"[SSH Client] Launching remote capture agent "
@@ -392,7 +413,9 @@ def start_remote_capture(client=None, *, only_if_generation=None, reset_redeploy
             _c_stdin, c_stdout, c_stderr = client.exec_command(cmd)
         except Exception as e:
             print(f"[SSH Client] Capture launch failed (keeping prior generation if any): {e}")
-            stream_healthy = False
+            # Only mark unhealthy if we still own this generation
+            if only_if_generation is None or capture_generation == only_if_generation:
+                stream_healthy = False
             return False
 
         old_channel = capture_channel
@@ -428,37 +451,18 @@ def start_remote_capture(client=None, *, only_if_generation=None, reset_redeploy
 
 def _maybe_redeploy_capture(generation):
     """After EOF on the active capture generation, redeploy a limited number of times."""
-    global capture_redeploy_attempts, stream_healthy, capture_generation, ssh_client
-    global capture_healthy_frame_streak
-
-    if generation != capture_generation:
-        return  # superseded by a newer capture session
-    if not ssh_client or not capture_running.is_set():
-        return
-
-    stream_healthy = False
-    capture_healthy_frame_streak = 0
-    if capture_redeploy_attempts >= CAPTURE_REDEPLOY_MAX:
-        print(
-            f"[SSH Reader] Capture EOF; redeploy limit ({CAPTURE_REDEPLOY_MAX}) reached. "
-            "UI will show stream_healthy=false."
-        )
-        return
-
-    capture_redeploy_attempts += 1
-    print(
-        f"[SSH Reader] Capture EOF; redeploying "
-        f"({capture_redeploy_attempts}/{CAPTURE_REDEPLOY_MAX})..."
-    )
+    # All generation / budget / health mutations happen inside start_remote_capture
+    # under _capture_lock so a stale EOF cannot clobber a newer session.
     try:
-        # Pass the EOF generation so a lock wait cannot clobber a newer session.
-        ok = start_remote_capture(ssh_client, only_if_generation=generation)
+        ok = start_remote_capture(
+            ssh_client,
+            only_if_generation=generation,
+            count_as_redeploy_attempt=True,
+        )
         if not ok:
             print("[SSH Reader] Capture redeploy skipped or launch failed.")
-            stream_healthy = False
     except Exception as e:
         print(f"[SSH Reader] Capture redeploy failed: {e}")
-        stream_healthy = False
 
 
 # Dynamic Screen Frame Reader from SSH Stdout with Buffer Bloat Fast-Forwarding
@@ -571,8 +575,10 @@ def remote_frame_reader(stdout_stream, running_event, generation):
         hit_eof = True
     finally:
         print(f"[SSH Reader] Reader terminated (gen={generation}).")
-        if hit_eof and generation == capture_generation:
-            stream_healthy = False
+        if hit_eof:
+            with _capture_lock:
+                if generation == capture_generation:
+                    stream_healthy = False
             _maybe_redeploy_capture(generation)
 
 # Thread to read remote pyautogui input standard error diagnostic logs
@@ -805,7 +811,9 @@ def connect_ssh(host, username, password, key_path, display, quality, fps):
             t_err.start()
 
         # 3. Deploy unbuffered Python capture agent (does not clear capture_running)
-        start_remote_capture(client, reset_redeploy_budget=True)
+        if not start_remote_capture(client, reset_redeploy_budget=True):
+            cleanup_ssh()
+            return False, "SSH connected but failed to start the remote capture agent."
 
         print("[SSH Client] Secure tunneling initialized successfully!")
         return True, "ok"
@@ -1061,36 +1069,55 @@ class StreamingHandler(BaseHTTPRequestHandler):
             body = self.rfile.read(content_length)
             settings = json.loads(body.decode())
             
-            quality_changed = False
-            fps_changed = False
-            
+            prev_quality = active_quality
+            prev_fps = active_fps
+            desired_quality = prev_quality
+            desired_fps = prev_fps
+
             if "quality" in settings:
-                q = max(10, min(100, int(settings["quality"])))
-                if q != active_quality:
-                    active_quality = q
-                    quality_changed = True
+                desired_quality = max(10, min(100, int(settings["quality"])))
             if "fps" in settings:
-                f = max(5, min(60, int(settings["fps"])))
-                if f != active_fps:
-                    active_fps = f
-                    fps_changed = True
-                    
+                desired_fps = max(5, min(60, int(settings["fps"])))
+
             # If settings updated, redeploy remote capture WITHOUT clearing capture_running
             # so active MJPEG /stream clients are not disconnected (avoids UI reconnect storms).
-            if quality_changed or fps_changed:
+            if desired_quality != prev_quality or desired_fps != prev_fps:
                 print(
                     f"[Server] Dynamic remote agent update: "
-                    f"Quality={active_quality}%, FPS={active_fps}"
+                    f"Quality={desired_quality}%, FPS={desired_fps}"
                 )
+                # Apply desired values only for the launch attempt; roll back on failure
+                # so /status does not claim settings the live capture is not using.
+                active_quality = desired_quality
+                active_fps = desired_fps
                 try:
-                    start_remote_capture(ssh_client, reset_redeploy_budget=True)
+                    ok = start_remote_capture(ssh_client, reset_redeploy_budget=True)
                 except Exception as e:
                     print(f"[Server] Failed to redeploy capture agent: {e}")
+                    ok = False
+
+                if not ok:
+                    active_quality = prev_quality
+                    active_fps = prev_fps
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({
+                        "status": "error",
+                        "message": "Failed to redeploy remote capture with new settings.",
+                        "quality": active_quality,
+                        "fps": active_fps,
+                    }).encode())
+                    return
 
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status": "ok"}')
+            self.wfile.write(json.dumps({
+                "status": "ok",
+                "quality": active_quality,
+                "fps": active_fps,
+            }).encode())
 
 # Main Entrypoint
 if __name__ == "__main__":
