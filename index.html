@@ -1363,6 +1363,11 @@
                     return;
                 }
 
+                stopStreaming();
+                settingsRequestId++;
+                stopReconnectPoll();
+                hideReconnectOverlay();
+
                 portalForm.style.display = 'none';
                 portalLoading.style.display = 'flex';
                 connError.style.display = 'none';
@@ -1429,6 +1434,11 @@
                 connError.style.display = 'block';
                 return;
             }
+
+            stopStreaming();
+            settingsRequestId++;
+            stopReconnectPoll();
+            hideReconnectOverlay();
 
             portalForm.style.display = 'none';
             portalLoading.style.display = 'flex';
@@ -1509,7 +1519,8 @@
                         stopReconnectPoll();
                         hideReconnectOverlay();
                     }
-                    isStreaming = false;
+                    stopStreaming();
+                    settingsRequestId++;
 
                     // Close settings panel
                     settingsPanel.classList.remove('open');
@@ -1526,9 +1537,6 @@
                             }).catch(() => {});
                         }
                     } catch(e) {}
-
-                    // Stop streaming image
-                    streamImg.src = '';
                     
                     // Hide warning banner
                     inputWarningBanner.style.display = 'none';
@@ -1562,6 +1570,12 @@
         let isStreaming = false;
         let framePending = false;
         let frameBlobUrl = null;
+        let frameRetryTimer = null;
+        let frameRetryDelayMs = 100;
+        const FRAME_RETRY_MAX_MS = 30000;
+        let settingsDebounceTimer = null;
+        let settingsRequestId = 0;
+        const SETTINGS_DEBOUNCE_MS = 400;
 
         // --- SSH Reconnection UI state ---
         let wasReconnecting = false;
@@ -1615,17 +1629,15 @@
             fetch('/status')
                 .then(res => res.json())
                 .then(data => {
-                    // Direct connection dropped — show portal immediately
+                    if (!isStreaming) return;
+                    // Direct / SSH session gone — restore portal
                     if (!data.reconnecting && !data.connected && !data.direct_connected) {
+                        hideReconnectOverlay();
                         stopReconnectPoll();
-                        isStreaming = false;
-                        streamImg.src = '';
-                        ctx.clearRect(0, 0, canvas.width, canvas.height);
-                        fpsValEl.textContent = '-- FPS';
-                        bwValEl.textContent = '-- KB/s';
-                        latencyValEl.textContent = '-- ms';
-                        resValEl.textContent = '-- x --';
-                        inputWarningBanner.style.display = 'none';
+                        stopStreaming();
+                        settingsRequestId++;
+                        document.getElementById('status-val').textContent = 'Session Lost';
+                        document.getElementById('status-val').style.color = '#ff5252';
                         overlay.style.opacity = '1';
                         overlay.style.pointerEvents = 'all';
                         portalForm.style.display = 'flex';
@@ -1638,10 +1650,9 @@
                         if (!wasReconnecting) { wasReconnecting = true; showReconnectSpinner(); }
                         showReconnectFailed();
                         stopReconnectPoll();
-                    } else if (data.reconnecting || !data.connected) {
+                    } else if (data.reconnecting) {
                         if (!wasReconnecting) { wasReconnecting = true; showReconnectSpinner(); }
                     } else if (data.connected && wasReconnecting) {
-                        // Back online — refresh view
                         wasReconnecting = false;
                         hideReconnectOverlay();
                         framePending = false;
@@ -1661,8 +1672,8 @@
         document.getElementById('reconnect-manual-btn').addEventListener('click', () => {
             hideReconnectOverlay();
             stopReconnectPoll();
-            isStreaming = false;
-            streamImg.src = '';
+            stopStreaming();
+            settingsRequestId++;
             ctx.clearRect(0, 0, canvas.width, canvas.height);
             fpsValEl.textContent = '-- FPS';
             bwValEl.textContent  = '-- KB/s';
@@ -1676,25 +1687,125 @@
             loadHistory();
         });
 
-        // Initialize Stream Connection
+        function clearSettingsDebounce() {
+            if (settingsDebounceTimer) {
+                clearTimeout(settingsDebounceTimer);
+                settingsDebounceTimer = null;
+            }
+        }
+
+        function clearFrameRetryTimer() {
+            if (frameRetryTimer) {
+                clearTimeout(frameRetryTimer);
+                frameRetryTimer = null;
+            }
+        }
+
+        function stopStreaming() {
+            isStreaming = false;
+            framePending = false;
+            clearFrameRetryTimer();
+            clearSettingsDebounce();
+            frameRetryDelayMs = 100;
+            streamImg.onload = null;
+            streamImg.onerror = null;
+            streamImg.src = '';
+        }
+
+        function scheduleFrameRetry() {
+            clearFrameRetryTimer();
+            if (!isStreaming) return;
+
+            const delay = frameRetryDelayMs;
+            frameRetryDelayMs = Math.min(frameRetryDelayMs * 2, FRAME_RETRY_MAX_MS);
+            console.warn(`Frame offline. Retrying in ${delay}ms (gated on /status)...`);
+
+            frameRetryTimer = setTimeout(() => {
+                if (!isStreaming) return;
+                fetch('/status')
+                    .then(res => res.json())
+                    .then(data => {
+                        if (!isStreaming) return;
+                        if (data.reconnect_failed) {
+                            wasReconnecting = true;
+                            showReconnectSpinner();
+                            showReconnectFailed();
+                            stopReconnectPoll();
+                            return;
+                        }
+                        if (data.reconnecting) {
+                            if (!wasReconnecting) {
+                                wasReconnecting = true;
+                                showReconnectSpinner();
+                            }
+                            document.getElementById('status-val').textContent = 'Reconnecting…';
+                            document.getElementById('status-val').style.color = '#ff5252';
+                            scheduleFrameRetry();
+                            return;
+                        }
+                        if (!data.connected && !data.direct_connected) {
+                            hideReconnectOverlay();
+                            stopReconnectPoll();
+                            clearSettingsDebounce();
+                            settingsRequestId++;
+                            document.getElementById('status-val').textContent = 'Session Lost';
+                            document.getElementById('status-val').style.color = '#ff5252';
+                            overlay.style.opacity = '1';
+                            overlay.style.pointerEvents = 'all';
+                            portalForm.style.display = 'flex';
+                            portalLoading.style.display = 'none';
+                            stopStreaming();
+                            return;
+                        }
+                        if (data.stream_healthy === false) {
+                            document.getElementById('status-val').textContent = 'Capture Recovering…';
+                            document.getElementById('status-val').style.color = '#ffc107';
+                        }
+                        if (wasReconnecting && data.connected) {
+                            wasReconnecting = false;
+                            hideReconnectOverlay();
+                        }
+                        fetchNextFrame();
+                    })
+                    .catch(err => {
+                        console.error('Status check failed during frame retry:', err);
+                        if (isStreaming) scheduleFrameRetry();
+                    });
+            }, delay);
+        }
+
+        // Initialize Stream Connection (resets backoff)
         function startStream() {
             isStreaming = true;
             framePending = false;
+            clearFrameRetryTimer();
+            frameRetryDelayMs = 100;
             
-            // Trigger status fetch and transition UI
             fetch('/status')
                 .then(res => res.json())
                 .then(data => {
+                    if (!isStreaming) return;
+                    if (!data.connected && !data.direct_connected) {
+                        console.error('No active session; not starting stream.');
+                        hideReconnectOverlay();
+                        stopStreaming();
+                        overlay.style.opacity = '1';
+                        overlay.style.pointerEvents = 'all';
+                        portalForm.style.display = 'flex';
+                        portalLoading.style.display = 'none';
+                        return;
+                    }
+
                     step3.className = 'progress-step done';
+                    document.getElementById('status-val').textContent = 'Connected';
+                    document.getElementById('status-val').style.color = 'var(--accent-secondary)';
                     
-                    // Set connection type based on what's active
                     if (data.direct_connected) {
                         connectionType = 'direct';
                     } else if (data.connected) {
                         connectionType = 'ssh';
                     }
                     
-                    // Hide connection overlay with smooth transition
                     setTimeout(() => {
                         overlay.style.opacity = '0';
                         overlay.style.pointerEvents = 'none';
@@ -1704,7 +1815,6 @@
                     nativeHeight = data.height || 1080;
                     resValEl.textContent = `${nativeWidth} x ${nativeHeight}`;
                     
-                    // Check if input is enabled remotely (presence of pyautogui on remote host)
                     if (data.input_enabled === false) {
                         console.log('[Input] pyautogui not available on remote host — view-only mode.');
                         viewOnly = true;
@@ -1717,26 +1827,29 @@
                     }
                     
                     applyScaling();
-                    
-                    // Start low-latency frame fetching loop
                     fetchNextFrame();
 
-                    // Start polling for disconnect/reconnect events (SSH only)
                     if (data.connected) {
                         startReconnectPoll();
                     }
                 })
                 .catch(err => {
                     console.error("Error reading status:", err);
-                    setTimeout(startStream, 1000);
+                    if (!isStreaming) return;
+                    const delay = frameRetryDelayMs;
+                    frameRetryDelayMs = Math.min(frameRetryDelayMs * 2, FRAME_RETRY_MAX_MS);
+                    clearFrameRetryTimer();
+                    frameRetryTimer = setTimeout(() => {
+                        if (isStreaming) startStream();
+                    }, delay);
                 });
         }
 
         function fetchNextFrame() {
             if (!isStreaming || framePending) return;
             framePending = true;
+            clearFrameRetryTimer();
 
-            // Fetch a single raw JPEG frame as binary blob to completely bypass browser MJPEG socket queues
             fetch('/frame?t=' + Date.now())
                 .then(res => {
                     if (res.status !== 200) throw new Error("Frame offline");
@@ -1745,18 +1858,22 @@
                 .then(blob => {
                     const reader = new FileReader();
                     reader.onload = () => {
+                        if (!isStreaming) { framePending = false; return; }
                         streamImg.src = reader.result;
                         framePending = false;
+                        frameRetryDelayMs = 100;
+                        document.getElementById('status-val').textContent = 'Connected';
+                        document.getElementById('status-val').style.color = 'var(--accent-secondary)';
                         requestAnimationFrame(fetchNextFrame);
                     };
                     reader.readAsDataURL(blob);
                 })
                 .catch(err => {
                     framePending = false;
-                    // Frame offline (non-200) means SSH dropped — probe status immediately
-                    // instead of waiting up to 2s for the scheduled reconnect poll.
-                    if (isStreaming) checkReconnectStatus();
-                    setTimeout(fetchNextFrame, 100);
+                    if (isStreaming) {
+                        checkReconnectStatus();
+                        scheduleFrameRetry();
+                    }
                 });
         }
 
@@ -2232,26 +2349,60 @@
             settingsPanel.classList.toggle('open');
         });
 
-        // Sliders & Text Updates
+        // Sliders & Text Updates (debounced so dragging does not spam capture redeploys)
         qualitySlider.addEventListener('input', (e) => {
             qualityLbl.textContent = `${e.target.value}%`;
-            updateServerSettings();
+            scheduleServerSettingsUpdate();
         });
 
         fpsSlider.addEventListener('input', (e) => {
             fpsLbl.textContent = `${e.target.value} FPS`;
-            updateServerSettings();
+            scheduleServerSettingsUpdate();
         });
 
+        function scheduleServerSettingsUpdate() {
+            if (settingsDebounceTimer) clearTimeout(settingsDebounceTimer);
+            settingsDebounceTimer = setTimeout(updateServerSettings, SETTINGS_DEBOUNCE_MS);
+        }
+
+        function syncSettingsSliders(quality, fps) {
+            if (typeof quality === 'number' && !Number.isNaN(quality)) {
+                qualitySlider.value = quality;
+                qualityLbl.textContent = `${quality}%`;
+            }
+            if (typeof fps === 'number' && !Number.isNaN(fps)) {
+                fpsSlider.value = fps;
+                fpsLbl.textContent = `${fps} FPS`;
+            }
+        }
+
         function updateServerSettings() {
+            settingsDebounceTimer = null;
+            if (!isStreaming) return;
+            const requestId = ++settingsRequestId;
             fetch('/settings', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    quality: parseInt(qualitySlider.value),
-                    fps: parseInt(fpsSlider.value)
+                    quality: parseInt(qualitySlider.value, 10),
+                    fps: parseInt(fpsSlider.value, 10)
                 })
-            }).catch(err => console.error("Error updating settings:", err));
+            })
+            .then(res => res.json())
+            .then(data => {
+                if (requestId !== settingsRequestId || settingsDebounceTimer) return;
+                if (!isStreaming) return;
+                if (data && (data.quality != null || data.fps != null)) {
+                    syncSettingsSliders(
+                        data.quality != null ? parseInt(data.quality, 10) : undefined,
+                        data.fps != null ? parseInt(data.fps, 10) : undefined
+                    );
+                }
+                if (data && data.status === 'error') {
+                    console.error(data.message || 'Settings update failed');
+                }
+            })
+            .catch(err => console.error("Error updating settings:", err));
         }
 
         function saveCurrentProfile() {

@@ -1,15 +1,16 @@
 package main
 
 import (
-	_ "embed"
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -26,6 +27,11 @@ import (
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
+)
+
+var (
+	errCaptureSkipped = errors.New("capture start skipped (stale generation or no session)")
+	errCaptureBudget  = errors.New("capture redeploy budget exhausted")
 )
 
 //go:embed index.html
@@ -54,31 +60,42 @@ type reconnectParams struct {
 	Rotation int
 }
 
+const (
+	captureRedeployMax        = 3
+	captureHealthyResetFrames = 30 // require sustained frames before resetting redeploy budget
+)
+
 // Thread-Safe Application State Container
 type AppState struct {
 	sync.Mutex
-	sshClient           *ssh.Client
-	sshInputStdin       io.WriteCloser
-	captureSession      chan struct{} // channel to stop active capture thread
-	latestFrame         []byte
-	latestWidth         int
-	latestHeight        int
-	activeDisplay       string
-	activeQuality       int
-	activeFPS           int
-	remoteInputEnabled  bool
-	remoteXauthority    string
-	pendingRequests     map[string]string // clientIP -> guestName
-	approvedIPs         map[string]bool   // clientIP -> true
-	tailscaleAuthURL    string
+	sshClient                 *ssh.Client
+	sshInputStdin             io.WriteCloser
+	captureSession            chan struct{} // channel to stop active capture thread
+	captureSSHSession         *ssh.Session  // active remote capture SSH session (closed on redeploy)
+	captureGeneration         int           // bumped to retire old readers without killing the SSH session
+	captureLaunchID           int           // bumped at each startRemoteCapture entry; commit only if still latest
+	streamHealthy             bool          // true while the current capture reader is receiving frames
+	captureRedeployAttempts   int
+	captureHealthyFrameStreak int
+	latestFrame               []byte
+	latestWidth               int
+	latestHeight              int
+	activeDisplay             string
+	activeQuality             int
+	activeFPS                 int
+	remoteInputEnabled        bool
+	remoteXauthority          string
+	pendingRequests           map[string]string // clientIP -> guestName
+	approvedIPs               map[string]bool   // clientIP -> true
+	tailscaleAuthURL          string
 	// Direct TCP connection state (Windows Direct mode)
-	directConn     net.Conn
-	directStop     chan struct{}
+	directConn net.Conn
+	directStop chan struct{}
 	// Reconnection state
-	reconnecting     bool
-	reconnectFailed  bool
-	reconnectStop    chan struct{} // closed to cancel an in-progress reconnect loop
-	lastParams       *reconnectParams
+	reconnecting    bool
+	reconnectFailed bool
+	reconnectStop   chan struct{} // closed to cancel an in-progress reconnect loop
+	lastParams      *reconnectParams
 }
 
 var state = &AppState{
@@ -185,6 +202,15 @@ func (s *AppState) CleanupSSH() {
 		close(s.captureSession)
 		s.captureSession = nil
 	}
+	if s.captureSSHSession != nil {
+		s.captureSSHSession.Close()
+		s.captureSSHSession = nil
+	}
+	s.captureGeneration++
+	s.streamHealthy = false
+	s.captureRedeployAttempts = 0
+	s.captureHealthyFrameStreak = 0
+	s.latestFrame = nil
 
 	// Close persistent input stream
 	if s.sshInputStdin != nil {
@@ -214,14 +240,202 @@ func (s *AppState) CleanupDirect() {
 		close(s.directStop)
 		s.directStop = nil
 	}
+	s.captureGeneration++
+	s.streamHealthy = false
 	s.latestFrame = nil
 	s.remoteInputEnabled = false
 }
 
-// Read raw frames from SSH stdout capture agent
-func (s *AppState) ReadCaptureFrames(stdout io.Reader, stopChan chan struct{}) {
+// publishFrame caches a decoded frame and marks the capture stream healthy.
+// generation must still be current under the same lock or the frame is dropped.
+func (s *AppState) publishFrame(generation int, jpeg []byte, w, h int) {
+	s.Lock()
+	defer s.Unlock()
+	if generation != s.captureGeneration {
+		return
+	}
+	if s.sshClient == nil && s.directConn == nil {
+		return
+	}
+	s.latestFrame = jpeg
+	s.latestWidth = w
+	s.latestHeight = h
+	s.streamHealthy = true
+	s.captureHealthyFrameStreak++
+	if s.captureHealthyFrameStreak >= captureHealthyResetFrames {
+		s.captureRedeployAttempts = 0
+	}
+}
+
+// startRemoteCapture deploys (or redeploys) the remote capture agent without
+// tearing down the SSH session. New capture is started before the old one is
+// retired so a failed launch keeps the prior generation alive.
+func (s *AppState) startRemoteCapture(
+	client *ssh.Client,
+	quality, fps int,
+	onlyIfGeneration *int,
+	resetBudget, countAsRedeploy bool,
+) error {
+	s.Lock()
+	if onlyIfGeneration != nil && s.captureGeneration != *onlyIfGeneration {
+		s.Unlock()
+		return errCaptureSkipped
+	}
+	if s.sshClient == nil || s.sshClient != client {
+		s.Unlock()
+		return errCaptureSkipped
+	}
+	if countAsRedeploy {
+		if s.captureRedeployAttempts >= captureRedeployMax {
+			s.streamHealthy = false
+			s.latestFrame = nil
+			log.Printf("[SSH Reader] Capture EOF; redeploy limit (%d) reached.", captureRedeployMax)
+			s.Unlock()
+			return errCaptureBudget
+		}
+		log.Printf("[SSH Reader] Capture EOF; redeploying (%d/%d)...",
+			s.captureRedeployAttempts+1, captureRedeployMax)
+	}
+
+	s.captureLaunchID++
+	myLaunchID := s.captureLaunchID
+
+	disp := s.activeDisplay
+	xauth := s.remoteXauthority
+	if quality <= 0 {
+		quality = s.activeQuality
+	}
+	if fps <= 0 {
+		fps = s.activeFPS
+	}
+	launchQuality, launchFPS := quality, fps
+	s.Unlock()
+
+	log.Printf("[SSH Client] Launching remote capture agent (q=%d fps=%d launch=%d)...",
+		launchQuality, launchFPS, myLaunchID)
+	capSess, err := client.NewSession()
+	if err != nil {
+		log.Printf("[SSH Client] Capture launch failed (keeping prior generation if any): %v", err)
+		s.Lock()
+		if s.captureLaunchID == myLaunchID && s.sshClient == client {
+			s.streamHealthy = false
+		}
+		s.Unlock()
+		return err
+	}
+	b64Cap := getRemoteCaptureCode(disp, launchQuality, launchFPS)
+	runCmd := fmt.Sprintf(
+		"DISPLAY=%s XAUTHORITY=%s python3 -u -c \"import base64; exec(base64.b64decode('%s').decode())\"",
+		disp, xauth, b64Cap,
+	)
+	stdout, errOut := capSess.StdoutPipe()
+	if errOut != nil {
+		capSess.Close()
+		log.Printf("[SSH Client] Capture stdout pipe failed: %v", errOut)
+		s.Lock()
+		if s.captureLaunchID == myLaunchID && s.sshClient == client {
+			s.streamHealthy = false
+		}
+		s.Unlock()
+		return errOut
+	}
+
+	s.Lock()
+	if s.captureLaunchID != myLaunchID || s.sshClient != client {
+		s.Unlock()
+		capSess.Close()
+		return errCaptureSkipped
+	}
+	if onlyIfGeneration != nil && s.captureGeneration != *onlyIfGeneration {
+		s.Unlock()
+		capSess.Close()
+		return errCaptureSkipped
+	}
+	oldStop := s.captureSession
+	oldSess := s.captureSSHSession
+	s.captureGeneration++
+	generation := s.captureGeneration
+	s.captureSession = make(chan struct{})
+	captureChan := s.captureSession
+	s.captureSSHSession = capSess
+	s.streamHealthy = false
+	s.captureHealthyFrameStreak = 0
+	if resetBudget {
+		s.captureRedeployAttempts = 0
+	} else if countAsRedeploy {
+		s.captureRedeployAttempts++
+	}
+	s.activeQuality = launchQuality
+	s.activeFPS = launchFPS
+	if s.lastParams != nil {
+		s.lastParams.Quality = launchQuality
+		s.lastParams.FPS = launchFPS
+	}
+	s.Unlock()
+
+	go func() {
+		s.ReadCaptureFrames(stdout, captureChan, generation)
+		capSess.Close()
+		s.afterCaptureExit(generation)
+	}()
+	go func() {
+		_ = capSess.Run(runCmd)
+	}()
+
+	if oldStop != nil {
+		close(oldStop)
+	}
+	if oldSess != nil {
+		oldSess.Close()
+	}
+	return nil
+}
+
+// afterCaptureExit handles EOF / stop of the active capture generation.
+func (s *AppState) afterCaptureExit(generation int) {
+	s.Lock()
+	if generation != s.captureGeneration {
+		s.Unlock()
+		return
+	}
+	if s.sshClient == nil || s.reconnecting {
+		s.streamHealthy = false
+		s.Unlock()
+		return
+	}
+	client := s.sshClient
+	q := s.activeQuality
+	f := s.activeFPS
+	gen := generation
+	s.Unlock()
+
+	err := s.startRemoteCapture(client, q, f, &gen, false, true)
+	if err == nil || errors.Is(err, errCaptureSkipped) {
+		return
+	}
+	if errors.Is(err, errCaptureBudget) {
+		return
+	}
+
+	s.Lock()
+	if generation != s.captureGeneration || s.sshClient == nil || s.reconnecting {
+		s.Unlock()
+		return
+	}
+	s.streamHealthy = false
+	s.latestFrame = nil
+	s.reconnecting = true
+	s.reconnectFailed = false
+	sc := s.reconnectStop
+	s.Unlock()
+	log.Println("[Reconnect] Capture launch failed — starting SSH reconnect loop.")
+	go s.startReconnectLoop(sc)
+}
+
+// Read raw frames from SSH stdout / direct TCP capture agent
+func (s *AppState) ReadCaptureFrames(stdout io.Reader, stopChan chan struct{}, generation int) {
 	buf := io.Reader(stdout)
-	log.Println("[SSH Reader] Dynamic capture stream started.")
+	log.Printf("[SSH Reader] Dynamic capture stream started (gen=%d).", generation)
 
 	for {
 		select {
@@ -229,34 +443,25 @@ func (s *AppState) ReadCaptureFrames(stdout io.Reader, stopChan chan struct{}) {
 			log.Println("[SSH Reader] Reader stopped.")
 			return
 		default:
-			// Read 2-byte width
 			var w uint16
 			if err := binary.Read(buf, binary.BigEndian, &w); err != nil {
 				return
 			}
-			// Read 2-byte height
 			var h uint16
 			if err := binary.Read(buf, binary.BigEndian, &h); err != nil {
 				return
 			}
-			// Read 4-byte JPEG size length
 			var length uint32
 			if err := binary.Read(buf, binary.BigEndian, &length); err != nil {
 				return
 			}
 
-			// Read exact length bytes
 			jpeg := make([]byte, length)
 			if _, err := io.ReadFull(buf, jpeg); err != nil {
 				return
 			}
 
-			// Cache latest frame in thread-safe state
-			s.Lock()
-			s.latestFrame = jpeg
-			s.latestWidth = int(w)
-			s.latestHeight = int(h)
-			s.Unlock()
+			s.publishFrame(generation, jpeg, int(w), int(h))
 		}
 	}
 }
@@ -417,6 +622,13 @@ func (s *AppState) doReconnect(p *reconnectParams, stopChan chan struct{}) error
 		close(s.captureSession)
 		s.captureSession = nil
 	}
+	if s.captureSSHSession != nil {
+		s.captureSSHSession.Close()
+		s.captureSSHSession = nil
+	}
+	s.captureGeneration++
+	s.streamHealthy = false
+	s.latestFrame = nil
 	if s.sshInputStdin != nil {
 		s.sshInputStdin.Close()
 		s.sshInputStdin = nil
@@ -425,10 +637,11 @@ func (s *AppState) doReconnect(p *reconnectParams, stopChan chan struct{}) error
 		s.sshClient.Close()
 	}
 	s.sshClient = client
+	s.activeDisplay = p.Display
+	s.activeQuality = p.Quality
+	s.activeFPS = p.FPS
 	s.remoteXauthority = xauth
-	s.captureSession = make(chan struct{})
-	captureChan := s.captureSession
-	s.reconnecting = false
+	s.reconnecting = true
 	s.reconnectFailed = false
 	kaStop := s.reconnectStop
 	s.Unlock()
@@ -454,51 +667,71 @@ func (s *AppState) doReconnect(p *reconnectParams, stopChan chan struct{}) error
 			stdin, errIn := inSess.StdinPipe()
 			if errIn == nil {
 				s.Lock()
-				s.sshInputStdin = stdin
-				s.remoteInputEnabled = true
+				owned := s.sshClient == client
+				if owned {
+					s.sshInputStdin = stdin
+					s.remoteInputEnabled = true
+				}
 				s.Unlock()
-				go func() {
-					inSess.Run(runCmd)
+				if !owned {
+					stdin.Close()
 					inSess.Close()
-					s.Lock()
-					s.remoteInputEnabled = false
-					s.Unlock()
-				}()
+				} else {
+					go func() {
+						inSess.Run(runCmd)
+						inSess.Close()
+						s.Lock()
+						if s.sshInputStdin == stdin {
+							s.remoteInputEnabled = false
+						}
+						s.Unlock()
+					}()
+				}
 			}
 		}
-	}
-
-	// Deploy screen capturer agent
-	capSess, err := client.NewSession()
-	if err == nil {
-		b64Cap := getRemoteCaptureCode(p.Display, p.Quality, p.FPS)
-		runCmd := fmt.Sprintf("DISPLAY=%s XAUTHORITY=%s python3 -u -c \"import base64; exec(base64.b64decode('%s').decode())\"", p.Display, xauth, b64Cap)
-		stdout, errOut := capSess.StdoutPipe()
-		if errOut == nil {
-			go func() {
-				s.ReadCaptureFrames(stdout, captureChan)
-			capSess.Close()
-			// Detect unexpected disconnect again
-			s.Lock()
-			unexpected := s.sshClient != nil && !s.reconnecting
-			if unexpected {
-				s.reconnecting = true
-				s.reconnectFailed = false
-				s.latestFrame = nil // clear stale frame so /frame returns 400
-				sc := s.reconnectStop
-				s.Unlock()
-				go s.startReconnectLoop(sc)
-			} else {
-				s.Unlock()
-			}
-			}()
-			go capSess.Run(runCmd)
+	} else {
+		s.Lock()
+		if s.sshClient == client {
+			s.remoteInputEnabled = false
 		}
+		s.Unlock()
 	}
 
+	if err := s.startRemoteCapture(client, p.Quality, p.FPS, nil, true, false); err != nil {
+		s.Lock()
+		if s.sshClient == client {
+			if s.captureSession != nil {
+				close(s.captureSession)
+				s.captureSession = nil
+			}
+			if s.captureSSHSession != nil {
+				s.captureSSHSession.Close()
+				s.captureSSHSession = nil
+			}
+			s.captureGeneration++
+			s.streamHealthy = false
+			s.latestFrame = nil
+			if s.sshInputStdin != nil {
+				s.sshInputStdin.Close()
+				s.sshInputStdin = nil
+			}
+			s.sshClient.Close()
+			s.sshClient = nil
+			s.remoteInputEnabled = false
+			s.reconnecting = true
+		}
+		s.Unlock()
+		return fmt.Errorf("failed to start remote capture: %w", err)
+	}
+
+	s.Lock()
+	if s.sshClient == client {
+		s.reconnecting = false
+		s.reconnectFailed = false
+	}
+	s.Unlock()
 	return nil
 }
-
 
 func getRemoteCaptureCode(display string, quality, fps int) string {
 	code := fmt.Sprintf(`import os, sys, time, io
@@ -791,6 +1024,7 @@ func handleFrame(w http.ResponseWriter, r *http.Request) {
 	state.Lock()
 	approved := state.approvedIPs[clientIP] || isOwner(r.RemoteAddr)
 	frame := state.latestFrame
+	connected := state.sshClient != nil || state.directConn != nil
 	state.Unlock()
 
 	if !approved {
@@ -798,7 +1032,7 @@ func handleFrame(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if frame == nil {
+	if !connected || frame == nil {
 		http.Error(w, "Frame offline", http.StatusBadRequest)
 		return
 	}
@@ -818,17 +1052,18 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"connected":         state.sshClient != nil,
-		"direct_connected":  state.directConn != nil,
-		"input_enabled":     state.remoteInputEnabled,
-		"width":             state.latestWidth,
-		"height":            state.latestHeight,
-		"fps":               state.activeFPS,
-		"quality":           state.activeQuality,
-		"is_owner":          isOwner(r.RemoteAddr),
-		"approved":          approved,
-		"reconnecting":      state.reconnecting,
-		"reconnect_failed":  state.reconnectFailed,
+		"connected":        state.sshClient != nil,
+		"direct_connected": state.directConn != nil,
+		"input_enabled":    state.remoteInputEnabled,
+		"width":            state.latestWidth,
+		"height":           state.latestHeight,
+		"fps":              state.activeFPS,
+		"quality":          state.activeQuality,
+		"stream_healthy":   state.streamHealthy && (state.sshClient != nil || state.directConn != nil),
+		"is_owner":         isOwner(r.RemoteAddr),
+		"approved":         approved,
+		"reconnecting":     state.reconnecting,
+		"reconnect_failed": state.reconnectFailed,
 	})
 }
 
@@ -1008,8 +1243,6 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 	state.activeDisplay = params.Display
 	state.activeQuality = params.Quality
 	state.activeFPS = params.FPS
-	state.captureSession = make(chan struct{})
-	captureChan := state.captureSession
 	// Store params for automatic reconnection (password kept in-memory only)
 	state.lastParams = &reconnectParams{
 		Target:   params.Target,
@@ -1087,33 +1320,22 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		log.Println("[Warning] 'pyautogui' was not found on the remote host. Inputs disabled.")
 	}
 
-	// Deploy unbuffered screen capturer agent
-	capSess, err := client.NewSession()
-	if err == nil {
-		b64Cap := getRemoteCaptureCode(params.Display, params.Quality, params.FPS)
-		runCmd := fmt.Sprintf("DISPLAY=%s XAUTHORITY=%s python3 -u -c \"import base64; exec(base64.b64decode('%s').decode())\"", params.Display, xauth, b64Cap)
-		stdout, errOut := capSess.StdoutPipe()
-		if errOut == nil {
-			go func() {
-				state.ReadCaptureFrames(stdout, captureChan)
-				capSess.Close()
-				// Detect unexpected disconnect (not triggered by CleanupSSH)
-				state.Lock()
-				unexpected := state.sshClient != nil && !state.reconnecting
-				if unexpected {
-					state.reconnecting = true
-					state.reconnectFailed = false
-					state.latestFrame = nil // clear stale frame so /frame returns 400
-					sc := state.reconnectStop
-					state.Unlock()
-					log.Println("[Reconnect] Unexpected disconnect — starting reconnect loop.")
-					go state.startReconnectLoop(sc)
-				} else {
-					state.Unlock()
-				}
-			}()
-			go capSess.Run(runCmd)
+	// Deploy unbuffered screen capturer agent (does not clear SSH session)
+	if err := state.startRemoteCapture(client, params.Quality, params.FPS, nil, true, false); err != nil {
+		state.Lock()
+		stillOurs := state.sshClient == client
+		state.Unlock()
+		if stillOurs {
+			state.CleanupSSH()
+		} else {
+			client.Close()
 		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{
+			"status":  "error",
+			"message": "SSH connected but failed to start the remote capture agent.",
+		})
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1211,20 +1433,28 @@ func handleConnectDirect(w http.ResponseWriter, r *http.Request) {
 
 	// Store connection in state
 	state.Lock()
+	if state.directStop != nil {
+		close(state.directStop)
+	}
 	state.directConn = conn
 	state.directStop = make(chan struct{})
 	state.remoteInputEnabled = true
+	state.captureGeneration++
+	generation := state.captureGeneration
+	state.streamHealthy = false
+	state.latestFrame = nil
 	capChan := state.directStop
 	state.Unlock()
 
 	// Start frame relay goroutine (reads binary frames from TCP conn)
 	// When the connection drops unexpectedly, clean up state automatically
 	go func() {
-		state.ReadCaptureFrames(conn, capChan)
+		state.ReadCaptureFrames(conn, capChan, generation)
 		state.Lock()
 		if state.directConn == conn {
 			state.directConn = nil
 			state.latestFrame = nil
+			state.streamHealthy = false
 			state.remoteInputEnabled = false
 		}
 		state.Unlock()
@@ -1454,12 +1684,18 @@ func handleInput(w http.ResponseWriter, r *http.Request) {
 func handleSettings(w http.ResponseWriter, r *http.Request) {
 	state.Lock()
 	client := state.sshClient
-	disp := state.activeDisplay
-	xauth := state.remoteXauthority
+	curQ := state.activeQuality
+	curF := state.activeFPS
 	state.Unlock()
 
+	w.Header().Set("Content-Type", "application/json")
 	if client == nil {
-		http.Error(w, "No active session", http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":  "error",
+			"message": "No active session",
+			"quality": curQ,
+			"fps":     curF,
+		})
 		return
 	}
 
@@ -1468,59 +1704,47 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 		FPS     int `json:"fps"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&settings); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":  "error",
+			"message": err.Error(),
+			"quality": curQ,
+			"fps":     curF,
+		})
+		return
+	}
+
+	q := curQ
+	f := curF
+	if settings.Quality > 0 {
+		q = settings.Quality
+	}
+	if settings.FPS > 0 {
+		f = settings.FPS
+	}
+
+	// Redeploy capture WITHOUT tearing down SSH; quality/fps commit only on success.
+	if err := state.startRemoteCapture(client, q, f, nil, true, false); err != nil {
+		state.Lock()
+		rq, rf := state.activeQuality, state.activeFPS
+		state.Unlock()
+		log.Printf("[Server] Failed to redeploy capture agent: %v", err)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":  "error",
+			"message": "Failed to redeploy remote capture with new settings.",
+			"quality": rq,
+			"fps":     rf,
+		})
 		return
 	}
 
 	state.Lock()
-	if settings.Quality > 0 {
-		state.activeQuality = settings.Quality
-	}
-	if settings.FPS > 0 {
-		state.activeFPS = settings.FPS
-	}
-	q := state.activeQuality
-	f := state.activeFPS
-
-	// Close old capture session channel
-	if state.captureSession != nil {
-		close(state.captureSession)
-		state.captureSession = make(chan struct{})
-	}
-	captureChan := state.captureSession
+	rq, rf := state.activeQuality, state.activeFPS
 	state.Unlock()
-
-	// Deploy new capturer agent with revised FPS / Quality settings
-	capSess, err := client.NewSession()
-	if err == nil {
-		b64Cap := getRemoteCaptureCode(disp, q, f)
-		runCmd := fmt.Sprintf("DISPLAY=%s XAUTHORITY=%s python3 -u -c \"import base64; exec(base64.b64decode('%s').decode())\"", disp, xauth, b64Cap)
-		stdout, errOut := capSess.StdoutPipe()
-		if errOut == nil {
-			go func() {
-				state.ReadCaptureFrames(stdout, captureChan)
-				capSess.Close()
-				// Detect unexpected disconnect (same as handleConnect / doReconnect)
-				state.Lock()
-				unexpected := state.sshClient != nil && !state.reconnecting
-				if unexpected {
-					state.reconnecting = true
-					state.reconnectFailed = false
-					state.latestFrame = nil
-					sc := state.reconnectStop
-					state.Unlock()
-					log.Println("[Reconnect] Unexpected disconnect detected via settings handler.")
-					go state.startReconnectLoop(sc)
-				} else {
-					state.Unlock()
-				}
-			}()
-			go capSess.Run(runCmd)
-		}
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.Write([]byte(`{"status": "ok"}`))
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":  "ok",
+		"quality": rq,
+		"fps":     rf,
+	})
 }
 
 // Tailscale Helpers & Integrations
