@@ -1,12 +1,12 @@
 Package: remote-viewer
-Version: 2.3.0
+Version: 2.3.1
 Architecture: amd64
 Maintainer: Yacov Drori <yacovdrori@gmail.com>
-Filename: pool/main/remote-viewer_2.3.0_amd64.deb
-Size: 5614336
-MD5sum: 0f234c3a026ac2343e180dbf91daf8e9
-SHA1: 2ee75e5438be8b8190ea31ad96e2f86008a6d47b
-SHA256: 598d00e08db0cffd4415837c875db4842af3de72cd07f39b2c3b4999bcdfeb7c
+Filename: pool/main/remote-viewer_2.3.1_amd64.deb
+Size: 5573672
+MD5sum: d9cc2ac81d5a484660942739426945aa
+SHA1: b8497e6d20bdac4a0fda004d589a972b0ac397e3
+SHA256: 2bfa48435b56a7ef3f8ac218711c73c1a8c79f78566d754e420a455a30271b16
 Section: utils
 Priority: optional
 Description: Sleek remote display viewer and input injector for Raspberry Pi over SSH.
