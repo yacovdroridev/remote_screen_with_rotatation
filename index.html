@@ -1774,17 +1774,29 @@
             }, delay);
         }
 
-        // Initialize Stream Connection (resets backoff)
-        function startStream() {
+        // Initialize Stream Connection.
+        // resetBackoff=true for user-initiated starts; false when retrying after status failure.
+        function startStream(resetBackoff = true) {
             isStreaming = true;
             framePending = false;
             clearFrameRetryTimer();
-            frameRetryDelayMs = 100;
+            if (resetBackoff) {
+                frameRetryDelayMs = 100;
+            }
             
             fetch('/status')
                 .then(res => res.json())
                 .then(data => {
                     if (!isStreaming) return;
+                    if (data.reconnecting) {
+                        if (!wasReconnecting) {
+                            wasReconnecting = true;
+                            showReconnectSpinner();
+                        }
+                        scheduleFrameRetry();
+                        startReconnectPoll();
+                        return;
+                    }
                     if (!data.connected && !data.direct_connected) {
                         console.error('No active session; not starting stream.');
                         hideReconnectOverlay();
@@ -1799,6 +1811,7 @@
                     step3.className = 'progress-step done';
                     document.getElementById('status-val').textContent = 'Connected';
                     document.getElementById('status-val').style.color = 'var(--accent-secondary)';
+                    frameRetryDelayMs = 100;
                     
                     if (data.direct_connected) {
                         connectionType = 'direct';
@@ -1840,7 +1853,7 @@
                     frameRetryDelayMs = Math.min(frameRetryDelayMs * 2, FRAME_RETRY_MAX_MS);
                     clearFrameRetryTimer();
                     frameRetryTimer = setTimeout(() => {
-                        if (isStreaming) startStream();
+                        if (isStreaming) startStream(false);
                     }, delay);
                 });
         }
@@ -2392,11 +2405,17 @@
             .then(data => {
                 if (requestId !== settingsRequestId || settingsDebounceTimer) return;
                 if (!isStreaming) return;
-                if (data && (data.quality != null || data.fps != null)) {
+                // Only sync sliders on successful SSH settings (or SSH rollback).
+                // Direct mode has no capture redeploy — ignore error payloads that would clamp to 0.
+                if (data && data.status === 'ok' && (data.quality != null || data.fps != null)) {
                     syncSettingsSliders(
                         data.quality != null ? parseInt(data.quality, 10) : undefined,
                         data.fps != null ? parseInt(data.fps, 10) : undefined
                     );
+                } else if (data && data.status === 'error' && connectionType !== 'direct' &&
+                           data.quality != null && data.fps != null &&
+                           (parseInt(data.quality, 10) > 0 || parseInt(data.fps, 10) > 0)) {
+                    syncSettingsSliders(parseInt(data.quality, 10), parseInt(data.fps, 10));
                 }
                 if (data && data.status === 'error') {
                     console.error(data.message || 'Settings update failed');

@@ -391,6 +391,44 @@ func (s *AppState) startRemoteCapture(
 	return nil
 }
 
+// forceReconnectFromKeepalive closes a dead SSH client and starts the reconnect
+// loop even when the capture reader has already exited (e.g. redeploy budget spent).
+func (s *AppState) forceReconnectFromKeepalive(client *ssh.Client) {
+	client.Close()
+	s.Lock()
+	if s.sshClient != client {
+		s.Unlock()
+		return
+	}
+	s.sshClient = nil
+	s.streamHealthy = false
+	s.latestFrame = nil
+	if s.captureSession != nil {
+		close(s.captureSession)
+		s.captureSession = nil
+	}
+	if s.captureSSHSession != nil {
+		s.captureSSHSession.Close()
+		s.captureSSHSession = nil
+	}
+	s.captureGeneration++
+	if s.sshInputStdin != nil {
+		s.sshInputStdin.Close()
+		s.sshInputStdin = nil
+	}
+	s.remoteInputEnabled = false
+	if s.reconnecting || s.reconnectStop == nil {
+		s.Unlock()
+		return
+	}
+	s.reconnecting = true
+	s.reconnectFailed = false
+	sc := s.reconnectStop
+	s.Unlock()
+	log.Println("[Reconnect] Keepalive failure — starting SSH reconnect loop.")
+	go s.startReconnectLoop(sc)
+}
+
 // afterCaptureExit handles EOF / stop of the active capture generation.
 func (s *AppState) afterCaptureExit(generation int) {
 	s.Lock()
@@ -398,15 +436,18 @@ func (s *AppState) afterCaptureExit(generation int) {
 		s.Unlock()
 		return
 	}
-	if s.sshClient == nil || s.reconnecting {
+	if s.sshClient == nil {
 		s.streamHealthy = false
 		s.Unlock()
 		return
 	}
+	// Redeploy even while reconnecting=true: doReconnect may still be finishing
+	// after startRemoteCapture returned, and the new reader can EOF immediately.
 	client := s.sshClient
 	q := s.activeQuality
 	f := s.activeFPS
 	gen := generation
+	alreadyReconnecting := s.reconnecting
 	s.Unlock()
 
 	err := s.startRemoteCapture(client, q, f, &gen, false, true)
@@ -414,11 +455,12 @@ func (s *AppState) afterCaptureExit(generation int) {
 		return
 	}
 	if errors.Is(err, errCaptureBudget) {
+		// Leave SSH up for now; keepalive / next transport fault will reconnect.
 		return
 	}
 
 	s.Lock()
-	if generation != s.captureGeneration || s.sshClient == nil || s.reconnecting {
+	if generation != s.captureGeneration || s.sshClient == nil || s.reconnecting || alreadyReconnecting {
 		s.Unlock()
 		return
 	}
@@ -488,12 +530,12 @@ func (s *AppState) startSSHKeepalive(client *ssh.Client, stopChan chan struct{})
 			case err := <-done:
 				if err != nil {
 					log.Printf("[Keepalive] SSH keepalive failed: %v — forcing reconnect", err)
-					client.Close()
+					s.forceReconnectFromKeepalive(client)
 					return
 				}
 			case <-time.After(10 * time.Second):
 				log.Println("[Keepalive] SSH keepalive timed out — forcing reconnect")
-				client.Close()
+				s.forceReconnectFromKeepalive(client)
 				return
 			case <-stopChan:
 				return
@@ -698,6 +740,19 @@ func (s *AppState) doReconnect(p *reconnectParams, stopChan chan struct{}) error
 	}
 
 	if err := s.startRemoteCapture(client, p.Quality, p.FPS, nil, true, false); err != nil {
+		// A newer launch on the same client superseding us is success, not failure.
+		if errors.Is(err, errCaptureSkipped) {
+			s.Lock()
+			ok := s.sshClient == client && s.captureSSHSession != nil
+			if ok {
+				s.reconnecting = false
+				s.reconnectFailed = false
+			}
+			s.Unlock()
+			if ok {
+				return nil
+			}
+		}
 		s.Lock()
 		if s.sshClient == client {
 			if s.captureSession != nil {
@@ -1322,6 +1377,17 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	// Deploy unbuffered screen capturer agent (does not clear SSH session)
 	if err := state.startRemoteCapture(client, params.Quality, params.FPS, nil, true, false); err != nil {
+		// Superseded by a newer launch on the same client — not a connect failure.
+		if errors.Is(err, errCaptureSkipped) {
+			state.Lock()
+			ok := state.sshClient == client && state.captureSSHSession != nil
+			state.Unlock()
+			if ok {
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+				return
+			}
+		}
 		state.Lock()
 		stillOurs := state.sshClient == client
 		state.Unlock()
