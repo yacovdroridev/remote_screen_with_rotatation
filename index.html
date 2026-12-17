@@ -1788,13 +1788,28 @@
                 .then(res => res.json())
                 .then(data => {
                     if (!isStreaming) return;
-                    if (data.reconnecting) {
-                        if (!wasReconnecting) {
-                            wasReconnecting = true;
-                            showReconnectSpinner();
-                        }
-                        scheduleFrameRetry();
+                    // Direct mode is independent of SSH reconnect flag.
+                    if (data.direct_connected) {
+                        // fall through to normal stream setup
+                    } else if (data.reconnecting && !data.connected) {
+                        // Finish portal→viewer handoff, then wait on reconnect overlay.
+                        step3.className = 'progress-step done';
+                        document.getElementById('status-val').textContent = 'Reconnecting…';
+                        document.getElementById('status-val').style.color = '#ff5252';
+                        portalLoading.style.display = 'none';
+                        portalForm.style.display = 'none';
+                        setTimeout(() => {
+                            overlay.style.opacity = '0';
+                            overlay.style.pointerEvents = 'none';
+                        }, 300);
+                        nativeWidth = data.width || nativeWidth || 1920;
+                        nativeHeight = data.height || nativeHeight || 1080;
+                        resValEl.textContent = `${nativeWidth} x ${nativeHeight}`;
+                        applyScaling();
+                        wasReconnecting = true;
+                        showReconnectSpinner();
                         startReconnectPoll();
+                        scheduleFrameRetry();
                         return;
                     }
                     if (!data.connected && !data.direct_connected) {

@@ -92,10 +92,11 @@ type AppState struct {
 	directConn net.Conn
 	directStop chan struct{}
 	// Reconnection state
-	reconnecting    bool
-	reconnectFailed bool
-	reconnectStop   chan struct{} // closed to cancel an in-progress reconnect loop
-	lastParams      *reconnectParams
+	reconnecting       bool
+	reconnectFailed    bool
+	reconnectStop      chan struct{} // closed to cancel an in-progress reconnect loop
+	autoReconnectArmed bool          // true only after a successful connect/capture handoff
+	lastParams         *reconnectParams
 }
 
 var state = &AppState{
@@ -196,6 +197,7 @@ func (s *AppState) CleanupSSH() {
 	}
 	s.reconnecting = false
 	s.reconnectFailed = false
+	s.autoReconnectArmed = false
 
 	// Close dynamic capture session
 	if s.captureSession != nil {
@@ -400,6 +402,12 @@ func (s *AppState) forceReconnectFromKeepalive(client *ssh.Client) {
 		s.Unlock()
 		return
 	}
+	// During an in-flight /connect (before capture succeeds), leave AppState
+	// alone so the connect failure path can CleanupSSH without a racing reconnect.
+	if !s.autoReconnectArmed {
+		s.Unlock()
+		return
+	}
 	s.sshClient = nil
 	s.streamHealthy = false
 	s.latestFrame = nil
@@ -417,7 +425,7 @@ func (s *AppState) forceReconnectFromKeepalive(client *ssh.Client) {
 		s.sshInputStdin = nil
 	}
 	s.remoteInputEnabled = false
-	if s.reconnecting || s.reconnectStop == nil {
+	if s.reconnecting || s.reconnectStop == nil || s.lastParams == nil {
 		s.Unlock()
 		return
 	}
@@ -460,9 +468,21 @@ func (s *AppState) afterCaptureExit(generation int) {
 	}
 
 	s.Lock()
-	if generation != s.captureGeneration || s.sshClient == nil || s.reconnecting || alreadyReconnecting {
+	if generation != s.captureGeneration || s.sshClient == nil {
 		s.Unlock()
 		return
+	}
+	// If a reconnect loop is already running, leave recovery to it.
+	// If reconnect finished while our redeploy failed, start a new loop.
+	if s.reconnecting {
+		s.Unlock()
+		return
+	}
+	if alreadyReconnecting {
+		// Handshake window closed with reconnecting=false but capture still dead.
+		log.Println("[Reconnect] Post-reconnect capture launch failed — restarting SSH reconnect loop.")
+	} else {
+		log.Println("[Reconnect] Capture launch failed — starting SSH reconnect loop.")
 	}
 	s.streamHealthy = false
 	s.latestFrame = nil
@@ -470,7 +490,6 @@ func (s *AppState) afterCaptureExit(generation int) {
 	s.reconnectFailed = false
 	sc := s.reconnectStop
 	s.Unlock()
-	log.Println("[Reconnect] Capture launch failed — starting SSH reconnect loop.")
 	go s.startReconnectLoop(sc)
 }
 
@@ -747,6 +766,7 @@ func (s *AppState) doReconnect(p *reconnectParams, stopChan chan struct{}) error
 			if ok {
 				s.reconnecting = false
 				s.reconnectFailed = false
+				s.autoReconnectArmed = true
 			}
 			s.Unlock()
 			if ok {
@@ -774,6 +794,7 @@ func (s *AppState) doReconnect(p *reconnectParams, stopChan chan struct{}) error
 			s.sshClient = nil
 			s.remoteInputEnabled = false
 			s.reconnecting = true
+			s.autoReconnectArmed = false
 		}
 		s.Unlock()
 		return fmt.Errorf("failed to start remote capture: %w", err)
@@ -783,6 +804,7 @@ func (s *AppState) doReconnect(p *reconnectParams, stopChan chan struct{}) error
 	if s.sshClient == client {
 		s.reconnecting = false
 		s.reconnectFailed = false
+		s.autoReconnectArmed = true
 	}
 	s.Unlock()
 	return nil
@@ -1381,6 +1403,9 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, errCaptureSkipped) {
 			state.Lock()
 			ok := state.sshClient == client && state.captureSSHSession != nil
+			if ok {
+				state.autoReconnectArmed = true
+			}
 			state.Unlock()
 			if ok {
 				w.Header().Set("Content-Type", "application/json")
@@ -1388,14 +1413,10 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		state.Lock()
-		stillOurs := state.sshClient == client
-		state.Unlock()
-		if stillOurs {
-			state.CleanupSSH()
-		} else {
-			client.Close()
-		}
+		// Always tear down connect state even if keepalive already closed the
+		// underlying client — cancels reconnectStop and clears lastParams arming.
+		state.CleanupSSH()
+		client.Close()
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{
 			"status":  "error",
@@ -1403,6 +1424,12 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+
+	state.Lock()
+	if state.sshClient == client {
+		state.autoReconnectArmed = true
+	}
+	state.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
