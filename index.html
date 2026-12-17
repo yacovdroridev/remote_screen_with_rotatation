@@ -1146,13 +1146,11 @@
 
         // Disconnect Session
         disconnectBtn.addEventListener('click', () => {
+            stopStreaming();
             fetch('/disconnect', { method: 'POST' })
                 .finally(() => {
                     // Close settings panel
                     settingsPanel.classList.remove('open');
-                    
-                    // Stop streaming image
-                    streamImg.src = '';
                     
                     // Hide warning banner
                     inputWarningBanner.style.display = 'none';
@@ -1165,6 +1163,8 @@
                     bwValEl.textContent = '-- KB/s';
                     latencyValEl.textContent = '-- ms';
                     resValEl.textContent = '-- x --';
+                    document.getElementById('status-val').textContent = 'Disconnected';
+                    document.getElementById('status-val').style.color = 'var(--text-muted)';
 
                     // Reveal Connection Overlay
                     overlay.style.opacity = '1';
@@ -1177,21 +1177,87 @@
                 });
         });
 
-        // Initialize Stream Connection
-        function startStream() {
-            // Set source
+        // Stream reconnect state — gated + exponential backoff (no infinite 1s loop)
+        let streamWanted = false;
+        let streamRetryTimer = null;
+        let streamRetryDelayMs = 1000;
+        const STREAM_RETRY_MAX_MS = 30000;
+
+        function clearStreamRetryTimer() {
+            if (streamRetryTimer) {
+                clearTimeout(streamRetryTimer);
+                streamRetryTimer = null;
+            }
+        }
+
+        function stopStreaming() {
+            streamWanted = false;
+            clearStreamRetryTimer();
+            streamRetryDelayMs = 1000;
+            streamImg.onload = null;
+            streamImg.onerror = null;
             streamImg.src = '';
-            streamImg.src = '/stream?t=' + Date.now();
-            
+        }
+
+        function scheduleStreamRetry() {
+            clearStreamRetryTimer();
+            if (!streamWanted) return;
+
+            const delay = streamRetryDelayMs;
+            streamRetryDelayMs = Math.min(streamRetryDelayMs * 2, STREAM_RETRY_MAX_MS);
+            console.warn(`Stream disconnect detected. Reconnecting in ${delay}ms (gated on /status)...`);
+
+            streamRetryTimer = setTimeout(() => {
+                if (!streamWanted) return;
+                fetch('/status')
+                    .then(res => res.json())
+                    .then(data => {
+                        if (!streamWanted) return;
+                        if (!data.connected) {
+                            console.error('SSH session not connected; stopping stream retries.');
+                            streamWanted = false;
+                            document.getElementById('status-val').textContent = 'Session Lost';
+                            document.getElementById('status-val').style.color = '#ff5252';
+                            return;
+                        }
+                        if (data.stream_healthy === false) {
+                            document.getElementById('status-val').textContent = 'Capture Recovering…';
+                            document.getElementById('status-val').style.color = '#ffc107';
+                        }
+                        attachStream();
+                    })
+                    .catch(err => {
+                        console.error('Status check failed during stream retry:', err);
+                        if (streamWanted) scheduleStreamRetry();
+                    });
+            }, delay);
+        }
+
+        // Initialize Stream Connection (resets backoff)
+        function startStream() {
+            streamWanted = true;
+            clearStreamRetryTimer();
+            streamRetryDelayMs = 1000;
+            attachStream();
+        }
+
+        function attachStream() {
+            if (!streamWanted) return;
+            clearStreamRetryTimer();
+
             streamImg.onload = () => {
+                if (!streamWanted) return;
+                streamRetryDelayMs = 1000;
                 step3.className = 'progress-step done';
-                
+                document.getElementById('status-val').textContent = 'Connected';
+                document.getElementById('status-val').style.color = 'var(--accent-secondary)';
+
                 // Hide connection overlay with smooth transition
                 setTimeout(() => {
                     overlay.style.opacity = '0';
                     overlay.style.pointerEvents = 'none';
                 }, 300);
-                
+
                 // Fetch native resolution and check input diagnostics status
                 fetch('/status')
                     .then(res => res.json())
@@ -1199,7 +1265,7 @@
                         nativeWidth = data.width || 1920;
                         nativeHeight = data.height || 1080;
                         resValEl.textContent = `${nativeWidth} x ${nativeHeight}`;
-                        
+
                         // Check if input is enabled remotely (presence of pyautogui on remote host)
                         if (data.input_enabled === false) {
                             inputWarningBanner.style.display = 'block';
@@ -1216,16 +1282,19 @@
                             viewOnlyBtn.style.color = '';
                             viewOnlyBtn.textContent = '🎮 Inputs Enabled';
                         }
-                        
+
                         applyScaling();
                     })
                     .catch(err => console.error("Error reading status:", err));
             };
 
             streamImg.onerror = () => {
-                console.error("Stream disconnect detected. Retrying...");
-                setTimeout(startStream, 1000);
+                if (!streamWanted) return;
+                scheduleStreamRetry();
             };
+
+            streamImg.src = '';
+            streamImg.src = '/stream?t=' + Date.now();
         }
 
         // Canvas Drawing and Rotation Engine
@@ -1698,18 +1767,27 @@
             settingsPanel.classList.toggle('open');
         });
 
-        // Sliders & Text Updates
+        // Sliders & Text Updates (debounced so dragging does not spam capture redeploys)
+        let settingsDebounceTimer = null;
+        const SETTINGS_DEBOUNCE_MS = 400;
+
         qualitySlider.addEventListener('input', (e) => {
             qualityLbl.textContent = `${e.target.value}%`;
-            updateServerSettings();
+            scheduleServerSettingsUpdate();
         });
 
         fpsSlider.addEventListener('input', (e) => {
             fpsLbl.textContent = `${e.target.value} FPS`;
-            updateServerSettings();
+            scheduleServerSettingsUpdate();
         });
 
+        function scheduleServerSettingsUpdate() {
+            if (settingsDebounceTimer) clearTimeout(settingsDebounceTimer);
+            settingsDebounceTimer = setTimeout(updateServerSettings, SETTINGS_DEBOUNCE_MS);
+        }
+
         function updateServerSettings() {
+            settingsDebounceTimer = null;
             fetch('/settings', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -1752,6 +1830,8 @@
         });
 
         refreshBtn.addEventListener('click', () => {
+            // Manual refresh: reset backoff and re-attach if a session is wanted/active
+            if (!streamWanted) streamWanted = true;
             startStream();
         });
 

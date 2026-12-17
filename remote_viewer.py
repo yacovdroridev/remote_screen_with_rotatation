@@ -22,9 +22,15 @@ latest_height = 1080
 ssh_client = None
 ssh_input_stdin = None
 capture_thread = None
-capture_running = threading.Event()
+capture_channel = None  # active remote capture SSH channel (closed on redeploy)
+capture_running = threading.Event()  # session-level: MJPEG clients keep looping while set
+capture_generation = 0  # bumped to retire old frame-reader threads without killing /stream
+stream_healthy = False  # True while the current capture reader is receiving frames
+capture_redeploy_attempts = 0
+CAPTURE_REDEPLOY_MAX = 3
 remote_input_enabled = False
 remote_xauthority = "~/.Xauthority"
+_capture_lock = threading.Lock()
 
 active_display = ":0"
 active_quality = 75
@@ -329,87 +335,196 @@ for line in sys.stdin:
 """
     return base64.b64encode(code.encode('utf-8')).decode('utf-8')
 
-# Dynamic Screen Frame Reader from SSH Stdout with Buffer Bloat Fast-Forwarding
-def remote_frame_reader(stdout_stream, running_event):
+def _mark_frame(jpeg_bytes, w, h):
+    """Publish a decoded frame and mark the capture stream healthy."""
     global latest_frame, latest_frame_time, latest_width, latest_height
-    
-    print("[SSH Reader] Dynamic capture stream started.")
+    global stream_healthy, capture_redeploy_attempts
+    latest_frame = jpeg_bytes
+    latest_width = w
+    latest_height = h
+    latest_frame_time = time.time()
+    stream_healthy = True
+    capture_redeploy_attempts = 0
+
+
+def start_remote_capture(client=None):
+    """
+    Deploy (or redeploy) the remote capture agent without clearing capture_running.
+    Closes the previous capture SSH channel so old agents exit; MJPEG /stream clients stay up.
+    """
+    global capture_thread, capture_channel, capture_generation, stream_healthy
+    global active_display, active_quality, active_fps, remote_xauthority, ssh_client
+
+    client = client or ssh_client
+    if not client:
+        return False
+
+    with _capture_lock:
+        capture_generation += 1
+        generation = capture_generation
+        stream_healthy = False
+
+        # Tear down previous remote capture process/channel only (keep session Event set)
+        if capture_channel is not None:
+            try:
+                capture_channel.close()
+            except Exception:
+                pass
+            capture_channel = None
+
+        print(
+            f"[SSH Client] Launching remote capture agent "
+            f"(gen={generation}, quality={active_quality}%, fps={active_fps})..."
+        )
+        b64_code = get_remote_capture_code(active_display, active_quality, active_fps)
+        cmd = (
+            f"DISPLAY={active_display} XAUTHORITY={remote_xauthority} "
+            f"python3 -u -c \"import base64; exec(base64.b64decode('{b64_code}').decode())\""
+        )
+        _c_stdin, c_stdout, c_stderr = client.exec_command(cmd)
+        capture_channel = c_stdout.channel
+
+        capture_thread = threading.Thread(
+            target=remote_frame_reader,
+            args=(c_stdout, capture_running, generation),
+            daemon=True,
+        )
+        capture_thread.start()
+
+        threading.Thread(
+            target=remote_capture_stderr_reader,
+            args=(c_stderr, capture_running, generation),
+            daemon=True,
+        ).start()
+
+    return True
+
+
+def _maybe_redeploy_capture(generation):
+    """After EOF on the active capture generation, redeploy a limited number of times."""
+    global capture_redeploy_attempts, stream_healthy, capture_generation, ssh_client
+
+    if generation != capture_generation:
+        return  # superseded by a newer capture session
+    if not ssh_client or not capture_running.is_set():
+        return
+
+    stream_healthy = False
+    if capture_redeploy_attempts >= CAPTURE_REDEPLOY_MAX:
+        print(
+            f"[SSH Reader] Capture EOF; redeploy limit ({CAPTURE_REDEPLOY_MAX}) reached. "
+            "UI will show stream_healthy=false."
+        )
+        return
+
+    capture_redeploy_attempts += 1
+    print(
+        f"[SSH Reader] Capture EOF; redeploying "
+        f"({capture_redeploy_attempts}/{CAPTURE_REDEPLOY_MAX})..."
+    )
     try:
-        while running_event.is_set():
+        start_remote_capture(ssh_client)
+    except Exception as e:
+        print(f"[SSH Reader] Capture redeploy failed: {e}")
+        stream_healthy = False
+
+
+# Dynamic Screen Frame Reader from SSH Stdout with Buffer Bloat Fast-Forwarding
+def remote_frame_reader(stdout_stream, running_event, generation):
+    global capture_generation, stream_healthy
+
+    print(f"[SSH Reader] Dynamic capture stream started (gen={generation}).")
+    hit_eof = False
+    try:
+        while running_event.is_set() and generation == capture_generation:
             # 1. Read width (2 bytes)
             w_bytes = stdout_stream.read(2)
             if not w_bytes or len(w_bytes) < 2:
                 print("[SSH Reader] Remote stream closed (EOF w).")
+                hit_eof = True
                 break
             w = int.from_bytes(w_bytes, 'big')
-            
+
             # 2. Read height (2 bytes)
             h_bytes = stdout_stream.read(2)
             if not h_bytes or len(h_bytes) < 2:
                 print("[SSH Reader] Remote stream closed (EOF h).")
+                hit_eof = True
                 break
             h = int.from_bytes(h_bytes, 'big')
-            
+
             # 3. Read length (4 bytes)
             len_bytes = stdout_stream.read(4)
             if not len_bytes or len(len_bytes) < 4:
                 print("[SSH Reader] Remote stream closed (EOF len).")
+                hit_eof = True
                 break
             length = int.from_bytes(len_bytes, 'big')
-            
+
+            # Guard against corrupt / absurd lengths that would hang the reader
+            if length <= 0 or length > 20_000_000:
+                print(f"[SSH Reader] Invalid frame length {length}; treating as stream fault.")
+                hit_eof = True
+                break
+
             # 4. Read JPEG bytes (variable size `length`)
             jpeg_bytes = b''
-            while len(jpeg_bytes) < length and running_event.is_set():
+            while len(jpeg_bytes) < length and running_event.is_set() and generation == capture_generation:
                 chunk = stdout_stream.read(length - len(jpeg_bytes))
                 if not chunk:
                     break
                 jpeg_bytes += chunk
-                
+
             if len(jpeg_bytes) == length:
-                latest_frame = jpeg_bytes
-                latest_width = w
-                latest_height = h
-                latest_frame_time = time.time()
-                
+                _mark_frame(jpeg_bytes, w, h)
+            else:
+                print("[SSH Reader] Incomplete JPEG payload; remote stream closed.")
+                hit_eof = True
+                break
+
             # BUFFER BLOAT FAST-FORWARD ELIMINATION:
             # If the SSH channel buffer has more data waiting, we are running behind!
             # Loop and read all pending frames immediately, keeping only the absolute latest frame.
-            # This completely destroys network accumulated latency and guarantees sub-100ms click reaction!
-            while stdout_stream.channel.recv_ready() and running_event.is_set():
-                # Read next frame immediately
+            while (
+                generation == capture_generation
+                and running_event.is_set()
+                and stdout_stream.channel.recv_ready()
+            ):
                 w_bytes = stdout_stream.read(2)
                 if not w_bytes or len(w_bytes) < 2:
                     break
                 w = int.from_bytes(w_bytes, 'big')
-                
+
                 h_bytes = stdout_stream.read(2)
                 if not h_bytes or len(h_bytes) < 2:
                     break
                 h = int.from_bytes(h_bytes, 'big')
-                
+
                 len_bytes = stdout_stream.read(4)
                 if not len_bytes or len(len_bytes) < 4:
                     break
                 length = int.from_bytes(len_bytes, 'big')
-                
+                if length <= 0 or length > 20_000_000:
+                    break
+
                 jpeg_bytes = b''
-                while len(jpeg_bytes) < length and running_event.is_set():
+                while len(jpeg_bytes) < length and running_event.is_set() and generation == capture_generation:
                     chunk = stdout_stream.read(length - len(jpeg_bytes))
                     if not chunk:
                         break
                     jpeg_bytes += chunk
-                    
+
                 if len(jpeg_bytes) == length:
-                    # Overwrite and retain only the latest frame!
-                    latest_frame = jpeg_bytes
-                    latest_width = w
-                    latest_height = h
-                    latest_frame_time = time.time()
-                
+                    _mark_frame(jpeg_bytes, w, h)
+
     except Exception as e:
         print(f"[SSH Reader] Exception in reader: {e}")
+        hit_eof = True
     finally:
-        print("[SSH Reader] Reader terminated.")
+        print(f"[SSH Reader] Reader terminated (gen={generation}).")
+        if hit_eof and generation == capture_generation:
+            stream_healthy = False
+            _maybe_redeploy_capture(generation)
 
 # Thread to read remote pyautogui input standard error diagnostic logs
 def remote_input_stderr_reader(stderr_stream, running_event):
@@ -423,9 +538,11 @@ def remote_input_stderr_reader(stderr_stream, running_event):
         pass
 
 # Thread to read remote capture agent standard error diagnostic logs
-def remote_capture_stderr_reader(stderr_stream, running_event):
+def remote_capture_stderr_reader(stderr_stream, running_event, generation=None):
     try:
         while running_event.is_set():
+            if generation is not None and generation != capture_generation:
+                break
             line = stderr_stream.readline()
             if not line:
                 break
@@ -482,12 +599,24 @@ def save_history(target, display, rotation, key_path):
 
 # Cleanup SSH session details cleanly
 def cleanup_ssh():
-    global ssh_client, ssh_input_stdin, capture_thread, capture_running, remote_input_enabled
-    
-    # 1. Stop capture reader thread
+    global ssh_client, ssh_input_stdin, capture_thread, capture_channel
+    global capture_running, capture_generation, stream_healthy, capture_redeploy_attempts
+    global remote_input_enabled
+
+    # 1. Stop capture reader + MJPEG client loops for this session
     capture_running.clear()
+    capture_generation += 1
+    stream_healthy = False
+    capture_redeploy_attempts = 0
     remote_input_enabled = False
-    
+
+    if capture_channel is not None:
+        try:
+            capture_channel.close()
+        except Exception:
+            pass
+        capture_channel = None
+
     # 2. Close input stream channel
     if ssh_input_stdin:
         try:
@@ -495,7 +624,7 @@ def cleanup_ssh():
         except Exception:
             pass
         ssh_input_stdin = None
-        
+
     # 3. Close central client socket
     if ssh_client:
         try:
@@ -503,7 +632,8 @@ def cleanup_ssh():
         except Exception:
             pass
         ssh_client = None
-        
+
+    capture_thread = None
     print("[SSH Cleanup] Disconnected from target Raspberry Pi.")
 
 # Helper to check and automatically install missing remote dependencies (pyautogui, mss, Pillow)
@@ -537,49 +667,51 @@ def verify_and_install_remote_dependencies(client, username, password):
 
 # Connect to Raspberry Pi via SSH
 def connect_ssh(host, username, password, key_path, display, quality, fps):
-    global ssh_client, ssh_input_stdin, capture_thread, capture_running, active_display, active_quality, active_fps, remote_input_enabled, remote_xauthority
-    
+    global ssh_client, ssh_input_stdin, capture_running, capture_redeploy_attempts
+    global active_display, active_quality, active_fps, remote_input_enabled, remote_xauthority
+
     # Secure cleanup first
     cleanup_ssh()
-    
+
     import paramiko
-    
+
     active_display = display
     active_quality = quality
     active_fps = fps
-    
+
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    
+
     try:
         print(f"[SSH Client] Connecting to {username}@{host}...")
-        
+
         # Determine Authentication Method
         if key_path:
             # Custom Private Key file authentication
             abs_key_path = os.path.expanduser(key_path)
             print(f"[SSH Client] Authenticating using custom private key: {abs_key_path}")
             client.connect(host, username=username, key_filename=abs_key_path, timeout=10)
-            
+
         elif password:
             # Password authentication
             print("[SSH Client] Authenticating using password...")
             client.connect(host, username=username, password=password, timeout=10)
-            
+
         else:
             # Passwordless: Search default keys (~/.ssh/id_rsa, etc.) and active SSH Agent
             print("[SSH Client] Attempting passwordless default SSH keys & SSH Agent search...")
             client.connect(host, username=username, allow_agent=True, look_for_keys=True, timeout=10)
-            
+
         # Connection established, store client
         ssh_client = client
-        
-        # Start capture event flag
+
+        # Start capture event flag (MJPEG clients may attach after this)
         capture_running.set()
-        
+        capture_redeploy_attempts = 0
+
         # Auto-verify and install remote dependencies
         verify_and_install_remote_dependencies(client, username, password)
-        
+
         # Detect correct Xauthority path dynamically on the remote system (e.g., GDM vs home directory)
         _, stdout_xauth, _ = client.exec_command(
             "if [ -f /run/user/$(id -u)/gdm/Xauthority ]; then echo /run/user/$(id -u)/gdm/Xauthority; else echo ~/.Xauthority; fi"
@@ -589,12 +721,14 @@ def connect_ssh(host, username, password, key_path, display, quality, fps):
             home_dir = f"/home/{username}" if username != "root" else "/root"
             remote_xauthority = f"{home_dir}/.Xauthority"
         print(f"[SSH Client] Dynamic Xauthority resolved to: {remote_xauthority}")
-        
+
         # 1. Verify remote pyautogui dependency
         print("[SSH Client] Verifying remote pyautogui dependency...")
-        _, stdout_chk, _ = client.exec_command(f"DISPLAY={display} XAUTHORITY={remote_xauthority} python3 -c 'import pyautogui'")
+        _, stdout_chk, _ = client.exec_command(
+            f"DISPLAY={display} XAUTHORITY={remote_xauthority} python3 -c 'import pyautogui'"
+        )
         exit_status = stdout_chk.channel.recv_exit_status()
-        
+
         if exit_status != 0:
             print("[Warning] 'pyautogui' was not found on the remote host.")
             print("Remote mouse and keyboard control will be disabled.")
@@ -604,45 +738,28 @@ def connect_ssh(host, username, password, key_path, display, quality, fps):
             # 2. Boot persistent pyautogui input session
             print("[SSH Client] Booting remote persistent pyautogui session...")
             b64_input_code = get_remote_input_code()
-            input_cmd = f"DISPLAY={display} XAUTHORITY={remote_xauthority} python3 -u -c \"import base64; exec(base64.b64decode('{b64_input_code}').decode())\""
+            input_cmd = (
+                f"DISPLAY={display} XAUTHORITY={remote_xauthority} "
+                f"python3 -u -c \"import base64; exec(base64.b64decode('{b64_input_code}').decode())\""
+            )
             stdin, stdout, stderr = client.exec_command(input_cmd)
             ssh_input_stdin = stdin
             remote_input_enabled = True
-            
+
             # Start background thread to output remote input errors to laptop console
             t_err = threading.Thread(
                 target=remote_input_stderr_reader,
                 args=(stderr, capture_running),
-                daemon=True
+                daemon=True,
             )
             t_err.start()
-        
-        # 3. Deploy unbuffered Python capture agent
-        print("[SSH Client] Launching remote unbuffered capture agent...")
-        b64_code = get_remote_capture_code(display, quality, fps)
-        cmd = f"DISPLAY={display} XAUTHORITY={remote_xauthority} python3 -u -c \"import base64; exec(base64.b64decode('{b64_code}').decode())\""
-        
-        c_stdin, c_stdout, c_stderr = client.exec_command(cmd)
-        
-        # Start read thread
-        capture_thread = threading.Thread(
-            target=remote_frame_reader,
-            args=(c_stdout, capture_running),
-            daemon=True
-        )
-        capture_thread.start()
-        
-        # Start background thread to output remote capture agent errors to laptop console
-        t_cap_err = threading.Thread(
-            target=remote_capture_stderr_reader,
-            args=(c_stderr, capture_running),
-            daemon=True
-        )
-        t_cap_err.start()
-        
+
+        # 3. Deploy unbuffered Python capture agent (does not clear capture_running)
+        start_remote_capture(client)
+
         print("[SSH Client] Secure tunneling initialized successfully!")
         return True, "ok"
-        
+
     except paramiko.AuthenticationException:
         cleanup_ssh()
         return False, "SSH Authentication failed: Key file invalid, password incorrect, or public key rejected."
@@ -714,6 +831,7 @@ class StreamingHandler(BaseHTTPRequestHandler):
             self.end_headers()
             status = {
                 "connected": ssh_client is not None,
+                "stream_healthy": bool(stream_healthy and ssh_client is not None),
                 "input_enabled": remote_input_enabled,
                 "width": latest_width,
                 "height": latest_height,
@@ -907,36 +1025,18 @@ class StreamingHandler(BaseHTTPRequestHandler):
                     active_fps = f
                     fps_changed = True
                     
-            # If settings updated, restart the remote agent with new values
+            # If settings updated, redeploy remote capture WITHOUT clearing capture_running
+            # so active MJPEG /stream clients are not disconnected (avoids UI reconnect storms).
             if quality_changed or fps_changed:
-                print(f"[Server] Dynamic remote agent update: Quality={active_quality}%, FPS={active_fps}")
-                
-                # Stop existing reader
-                capture_running.clear()
-                
-                # Re-deploy agent with new parameters
-                b64_code = get_remote_capture_code(active_display, active_quality, active_fps)
-                cmd = f"DISPLAY={active_display} XAUTHORITY={remote_xauthority} python3 -u -c \"import base64; exec(base64.b64decode('{b64_code}').decode())\""
-                
-                c_stdin, c_stdout, c_stderr = ssh_client.exec_command(cmd)
-                
-                # Restart reader thread
-                capture_running.set()
-                capture_thread = threading.Thread(
-                    target=remote_frame_reader,
-                    args=(c_stdout, capture_running),
-                    daemon=True
+                print(
+                    f"[Server] Dynamic remote agent update: "
+                    f"Quality={active_quality}%, FPS={active_fps}"
                 )
-                capture_thread.start()
-                
-                # Restart capture stderr reader thread
-                t_cap_err = threading.Thread(
-                    target=remote_capture_stderr_reader,
-                    args=(c_stderr, capture_running),
-                    daemon=True
-                )
-                t_cap_err.start()
-                
+                try:
+                    start_remote_capture(ssh_client)
+                except Exception as e:
+                    print(f"[Server] Failed to redeploy capture agent: {e}")
+
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
