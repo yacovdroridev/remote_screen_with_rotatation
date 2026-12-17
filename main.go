@@ -833,8 +833,21 @@ func (s *AppState) doReconnect(p *reconnectParams, stopChan chan struct{}) error
 	xauth := gEnv.Xauthority
 	ensureRemoteGrim(client, p.Password, gEnv.WaylandDisplay != "" || gEnv.SessionType == "wayland")
 
+	// Probe/grim can block for a while; re-check cancel before mutating shared state.
+	select {
+	case <-stopChan:
+		client.Close()
+		return fmt.Errorf("cancelled")
+	default:
+	}
+
 	// Tear down previous session cleanly (without clearing lastParams or reconnectStop)
 	s.Lock()
+	if s.reconnectStop != stopChan {
+		s.Unlock()
+		client.Close()
+		return fmt.Errorf("cancelled")
+	}
 	if s.captureSession != nil {
 		close(s.captureSession)
 		s.captureSession = nil
@@ -1027,8 +1040,17 @@ def try_imagegrab():
         sys.stderr.flush()
         return None
 
+def is_mostly_black(im, thresh=8):
+    try:
+        s = im.resize((32, 18)).convert('L')
+        px = list(s.getdata())
+        return (sum(px) / max(1, len(px))) < thresh
+    except Exception:
+        return False
+
 last_capture = 0
 interval = 1.0 / %d
+wayland_mode = prefer_wayland or bool(os.environ.get('WAYLAND_DISPLAY'))
 
 while True:
     now = time.time()
@@ -1038,7 +1060,7 @@ while True:
     last_capture = time.time()
 
     img = None
-    if prefer_wayland or os.environ.get('WAYLAND_DISPLAY'):
+    if wayland_mode:
         try:
             img = try_grim()
         except Exception as e:
@@ -1046,9 +1068,18 @@ while True:
             sys.stderr.flush()
     if not img:
         img = try_mss()
+        # On Wayland, mss often returns a solid black X11/XWayland buffer — do not treat as success.
+        if img is not None and wayland_mode and is_mostly_black(img):
+            sys.stderr.write("[Remote Capture Error] discarding near-black mss frame on Wayland\n")
+            sys.stderr.flush()
+            img = None
     if not img:
         img = try_imagegrab()
-    if not img and not (prefer_wayland or os.environ.get('WAYLAND_DISPLAY')):
+        if img is not None and wayland_mode and is_mostly_black(img):
+            sys.stderr.write("[Remote Capture Error] discarding near-black ImageGrab frame on Wayland\n")
+            sys.stderr.flush()
+            img = None
+    if not img and not wayland_mode:
         try:
             img = try_grim()
         except Exception as e:
@@ -1527,11 +1558,11 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 	// Start SSH keepalive — detects silent network drops that TCP alone misses
 	go state.startSSHKeepalive(client, kaStop)
 
-	// Install remote deps asynchronously
-	verifyAndInstallDependencies(client, params.Password)
+	// Install remote deps (use effectivePassword so saved/encrypted passwords work with sudo)
+	verifyAndInstallDependencies(client, effectivePassword)
 
 	gEnv := resolveRemoteGraphicalEnv(client, username)
-	ensureRemoteGrim(client, params.Password, gEnv.WaylandDisplay != "" || gEnv.SessionType == "wayland")
+	ensureRemoteGrim(client, effectivePassword, gEnv.WaylandDisplay != "" || gEnv.SessionType == "wayland")
 	state.Lock()
 	state.remoteXauthority = gEnv.Xauthority
 	state.remoteWaylandDisplay = gEnv.WaylandDisplay
