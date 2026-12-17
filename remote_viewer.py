@@ -27,7 +27,9 @@ capture_running = threading.Event()  # session-level: MJPEG clients keep looping
 capture_generation = 0  # bumped to retire old frame-reader threads without killing /stream
 stream_healthy = False  # True while the current capture reader is receiving frames
 capture_redeploy_attempts = 0
+capture_healthy_frame_streak = 0  # consecutive good frames; used to reset redeploy budget
 CAPTURE_REDEPLOY_MAX = 3
+CAPTURE_HEALTHY_RESET_FRAMES = 30  # require sustained frames before resetting redeploy budget
 remote_input_enabled = False
 remote_xauthority = "~/.Xauthority"
 _capture_lock = threading.Lock()
@@ -338,51 +340,75 @@ for line in sys.stdin:
 def _mark_frame(jpeg_bytes, w, h):
     """Publish a decoded frame and mark the capture stream healthy."""
     global latest_frame, latest_frame_time, latest_width, latest_height
-    global stream_healthy, capture_redeploy_attempts
+    global stream_healthy, capture_redeploy_attempts, capture_healthy_frame_streak
     latest_frame = jpeg_bytes
     latest_width = w
     latest_height = h
     latest_frame_time = time.time()
     stream_healthy = True
-    capture_redeploy_attempts = 0
+    # Only reset the redeploy budget after sustained healthy frames — a single
+    # frame before crash must not restore unlimited relaunches.
+    capture_healthy_frame_streak += 1
+    if capture_healthy_frame_streak >= CAPTURE_HEALTHY_RESET_FRAMES:
+        capture_redeploy_attempts = 0
 
 
-def start_remote_capture(client=None):
+def start_remote_capture(client=None, *, only_if_generation=None, reset_redeploy_budget=False):
     """
     Deploy (or redeploy) the remote capture agent without clearing capture_running.
-    Closes the previous capture SSH channel so old agents exit; MJPEG /stream clients stay up.
+    MJPEG /stream clients stay up across redeploys.
+
+    only_if_generation: if set, no-op unless capture_generation still matches
+    (prevents a stale EOF redeploy from killing a newer settings/session capture).
+    reset_redeploy_budget: True for user-driven connect/settings; False for EOF recovery.
     """
     global capture_thread, capture_channel, capture_generation, stream_healthy
+    global capture_redeploy_attempts, capture_healthy_frame_streak
     global active_display, active_quality, active_fps, remote_xauthority, ssh_client
 
-    client = client or ssh_client
-    if not client:
-        return False
-
     with _capture_lock:
-        capture_generation += 1
-        generation = capture_generation
-        stream_healthy = False
+        if only_if_generation is not None and capture_generation != only_if_generation:
+            return False
 
-        # Tear down previous remote capture process/channel only (keep session Event set)
-        if capture_channel is not None:
-            try:
-                capture_channel.close()
-            except Exception:
-                pass
-            capture_channel = None
+        client = client or ssh_client
+        if not client:
+            return False
+        if only_if_generation is not None and not capture_running.is_set():
+            return False
 
         print(
             f"[SSH Client] Launching remote capture agent "
-            f"(gen={generation}, quality={active_quality}%, fps={active_fps})..."
+            f"(quality={active_quality}%, fps={active_fps})..."
         )
         b64_code = get_remote_capture_code(active_display, active_quality, active_fps)
         cmd = (
             f"DISPLAY={active_display} XAUTHORITY={remote_xauthority} "
             f"python3 -u -c \"import base64; exec(base64.b64decode('{b64_code}').decode())\""
         )
-        _c_stdin, c_stdout, c_stderr = client.exec_command(cmd)
+
+        # Launch the new agent BEFORE retiring the old channel/generation so a
+        # failed exec_command leaves the previous reader intact when possible.
+        try:
+            _c_stdin, c_stdout, c_stderr = client.exec_command(cmd)
+        except Exception as e:
+            print(f"[SSH Client] Capture launch failed (keeping prior generation if any): {e}")
+            stream_healthy = False
+            return False
+
+        old_channel = capture_channel
+        capture_generation += 1
+        generation = capture_generation
+        stream_healthy = False
+        capture_healthy_frame_streak = 0
+        if reset_redeploy_budget:
+            capture_redeploy_attempts = 0
+
         capture_channel = c_stdout.channel
+        if old_channel is not None:
+            try:
+                old_channel.close()
+            except Exception:
+                pass
 
         capture_thread = threading.Thread(
             target=remote_frame_reader,
@@ -403,6 +429,7 @@ def start_remote_capture(client=None):
 def _maybe_redeploy_capture(generation):
     """After EOF on the active capture generation, redeploy a limited number of times."""
     global capture_redeploy_attempts, stream_healthy, capture_generation, ssh_client
+    global capture_healthy_frame_streak
 
     if generation != capture_generation:
         return  # superseded by a newer capture session
@@ -410,6 +437,7 @@ def _maybe_redeploy_capture(generation):
         return
 
     stream_healthy = False
+    capture_healthy_frame_streak = 0
     if capture_redeploy_attempts >= CAPTURE_REDEPLOY_MAX:
         print(
             f"[SSH Reader] Capture EOF; redeploy limit ({CAPTURE_REDEPLOY_MAX}) reached. "
@@ -423,7 +451,11 @@ def _maybe_redeploy_capture(generation):
         f"({capture_redeploy_attempts}/{CAPTURE_REDEPLOY_MAX})..."
     )
     try:
-        start_remote_capture(ssh_client)
+        # Pass the EOF generation so a lock wait cannot clobber a newer session.
+        ok = start_remote_capture(ssh_client, only_if_generation=generation)
+        if not ok:
+            print("[SSH Reader] Capture redeploy skipped or launch failed.")
+            stream_healthy = False
     except Exception as e:
         print(f"[SSH Reader] Capture redeploy failed: {e}")
         stream_healthy = False
@@ -485,6 +517,8 @@ def remote_frame_reader(stdout_stream, running_event, generation):
             # BUFFER BLOAT FAST-FORWARD ELIMINATION:
             # If the SSH channel buffer has more data waiting, we are running behind!
             # Loop and read all pending frames immediately, keeping only the absolute latest frame.
+            # Any protocol fault here must abort the outer reader (hit_eof) — never leave
+            # unread JPEG bytes that would desynchronize the next header parse.
             while (
                 generation == capture_generation
                 and running_event.is_set()
@@ -492,19 +526,27 @@ def remote_frame_reader(stdout_stream, running_event, generation):
             ):
                 w_bytes = stdout_stream.read(2)
                 if not w_bytes or len(w_bytes) < 2:
+                    hit_eof = True
                     break
                 w = int.from_bytes(w_bytes, 'big')
 
                 h_bytes = stdout_stream.read(2)
                 if not h_bytes or len(h_bytes) < 2:
+                    hit_eof = True
                     break
                 h = int.from_bytes(h_bytes, 'big')
 
                 len_bytes = stdout_stream.read(4)
                 if not len_bytes or len(len_bytes) < 4:
+                    hit_eof = True
                     break
                 length = int.from_bytes(len_bytes, 'big')
                 if length <= 0 or length > 20_000_000:
+                    print(
+                        f"[SSH Reader] Invalid frame length {length} in fast-forward; "
+                        "treating as stream fault."
+                    )
+                    hit_eof = True
                     break
 
                 jpeg_bytes = b''
@@ -516,6 +558,13 @@ def remote_frame_reader(stdout_stream, running_event, generation):
 
                 if len(jpeg_bytes) == length:
                     _mark_frame(jpeg_bytes, w, h)
+                else:
+                    print("[SSH Reader] Incomplete JPEG in fast-forward; treating as stream fault.")
+                    hit_eof = True
+                    break
+
+            if hit_eof:
+                break
 
     except Exception as e:
         print(f"[SSH Reader] Exception in reader: {e}")
@@ -601,13 +650,14 @@ def save_history(target, display, rotation, key_path):
 def cleanup_ssh():
     global ssh_client, ssh_input_stdin, capture_thread, capture_channel
     global capture_running, capture_generation, stream_healthy, capture_redeploy_attempts
-    global remote_input_enabled
+    global capture_healthy_frame_streak, remote_input_enabled
 
     # 1. Stop capture reader + MJPEG client loops for this session
     capture_running.clear()
     capture_generation += 1
     stream_healthy = False
     capture_redeploy_attempts = 0
+    capture_healthy_frame_streak = 0
     remote_input_enabled = False
 
     if capture_channel is not None:
@@ -755,7 +805,7 @@ def connect_ssh(host, username, password, key_path, display, quality, fps):
             t_err.start()
 
         # 3. Deploy unbuffered Python capture agent (does not clear capture_running)
-        start_remote_capture(client)
+        start_remote_capture(client, reset_redeploy_budget=True)
 
         print("[SSH Client] Secure tunneling initialized successfully!")
         return True, "ok"
@@ -1033,7 +1083,7 @@ class StreamingHandler(BaseHTTPRequestHandler):
                     f"Quality={active_quality}%, FPS={active_fps}"
                 )
                 try:
-                    start_remote_capture(ssh_client)
+                    start_remote_capture(ssh_client, reset_redeploy_budget=True)
                 except Exception as e:
                     print(f"[Server] Failed to redeploy capture agent: {e}")
 

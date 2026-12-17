@@ -1071,6 +1071,9 @@
                 return;
             }
 
+            // Stop any prior stream retries before establishing a new SSH session
+            stopStreaming();
+
             // Show progress screen
             portalForm.style.display = 'none';
             portalLoading.style.display = 'flex';
@@ -1218,6 +1221,11 @@
                             streamWanted = false;
                             document.getElementById('status-val').textContent = 'Session Lost';
                             document.getElementById('status-val').style.color = '#ff5252';
+                            // Restore connect portal so the form is reachable without manual Disconnect
+                            overlay.style.opacity = '1';
+                            overlay.style.pointerEvents = 'all';
+                            portalForm.style.display = 'flex';
+                            portalLoading.style.display = 'none';
                             return;
                         }
                         if (data.stream_healthy === false) {
