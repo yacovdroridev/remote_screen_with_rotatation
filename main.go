@@ -1775,13 +1775,20 @@ func handleInput(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleSettings(w http.ResponseWriter, r *http.Request) {
+	clientIP := getClientIP(r)
 	state.Lock()
+	approved := state.approvedIPs[clientIP] || isOwner(r.RemoteAddr)
 	client := state.sshClient
 	curQ := state.activeQuality
 	curF := state.activeFPS
 	state.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
+	if !approved {
+		http.Error(w, "Access Denied", http.StatusForbidden)
+		return
+	}
+
 	if client == nil {
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"status":  "error",
@@ -1813,6 +1820,19 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if settings.FPS > 0 {
 		f = settings.FPS
+	}
+	// Clamp to UI ranges so untrusted clients cannot force extreme redeploys.
+	if q < 10 {
+		q = 10
+	}
+	if q > 100 {
+		q = 100
+	}
+	if f < 5 {
+		f = 5
+	}
+	if f > 60 {
+		f = 60
 	}
 
 	// Redeploy capture WITHOUT tearing down SSH; quality/fps commit only on success.
