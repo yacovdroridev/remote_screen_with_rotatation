@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Antigravity Remote Screen Viewer (v2.2.1)</title>
+    <title>Antigravity Remote Screen Viewer (v2.3.0)</title>
     <!-- Modern Premium Typography -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -143,6 +143,9 @@
             display: flex;
             align-items: center;
             gap: 20px;
+            flex-wrap: wrap;
+            justify-content: center;
+            max-width: calc(100vw - 40px);
         }
 
         .control-group {
@@ -209,6 +212,19 @@
             background: rgba(255, 82, 82, 0.15);
             border-color: #ff5252;
             box-shadow: 0 0 12px rgba(255, 82, 82, 0.4);
+        }
+        #toolbar-disconnect-btn {
+            background: rgba(255, 82, 82, 0.12);
+            border-color: #ff5252;
+            color: #ff5252;
+        }
+        #toolbar-disconnect-btn:hover {
+            background: rgba(255, 82, 82, 0.25);
+            box-shadow: 0 0 16px rgba(255, 82, 82, 0.5);
+        }
+        #controls-panel .btn {
+            height: 34px;
+            box-sizing: border-box;
         }
 
         /* Settings Input */
@@ -564,42 +580,73 @@
                     <div class="logo-dot" style="background-color: var(--accent-primary); box-shadow: 0 0 10px var(--accent-primary);"></div>
                     <h2>RASPBERRY PI REMOTE CONNECT</h2>
                 </div>
-                <span style="background: rgba(0, 240, 255, 0.1); border: 1px solid rgba(0, 240, 255, 0.25); color: var(--accent-primary); font-size: 9px; font-weight: 800; padding: 2px 8px; border-radius: 20px; letter-spacing: 0.5px;">v2.2.1</span>
+                <span style="background: rgba(0, 240, 255, 0.1); border: 1px solid rgba(0, 240, 255, 0.25); color: var(--accent-primary); font-size: 9px; font-weight: 800; padding: 2px 8px; border-radius: 20px; letter-spacing: 0.5px;">v2.3.0</span>
             </div>
             
             <div class="portal-body" id="portal-form">
-                <!-- Recent Connection Chips -->
-                <div id="recent-profiles-container" style="display: none; flex-direction: column; gap: 6px;">
-                    <label style="font-size: 10px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px;">Recent Connections</label>
-                    <div id="recent-profiles-list" style="display: flex; flex-wrap: wrap; gap: 6px; max-height: 80px; overflow-y: auto; padding-right: 4px;">
-                        <!-- Connection chips will be dynamically rendered here -->
+                <!-- Connection Type Toggle -->
+                <div style="display: flex; gap: 8px; margin-bottom: 4px;">
+                    <button class="btn active" id="conn-type-ssh-btn" style="flex: 1; justify-content: center; font-size: 11px; height: 32px; padding: 4px;">🔒 SSH Connection</button>
+                    <button class="btn" id="conn-type-direct-btn" style="flex: 1; justify-content: center; font-size: 11px; height: 32px; padding: 4px;">🖥️ Windows Direct</button>
+                </div>
+
+                <!-- SSH Connection Fields -->
+                <div id="ssh-conn-fields">
+                    <!-- Recent Connection Chips -->
+                    <div id="recent-profiles-container" style="display: none; flex-direction: column; gap: 6px; margin-bottom: 8px;">
+                        <label style="font-size: 10px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 1px;">Recent Connections</label>
+                        <div id="recent-thumbnails" style="display: flex; gap: 10px; overflow-x: auto; padding-bottom: 4px;">
+                            <!-- Screenshot thumbnails rendered here -->
+                        </div>
+                    </div>
+
+                    <div class="input-field">
+                        <label>SSH Connection Target</label>
+                        <input type="text" class="portal-input" id="conn-target" value="" placeholder="username@ip_address">
+                    </div>
+
+                    <!-- Auth Type Toggle Panel -->
+                    <div class="input-field">
+                        <label>Authentication Mode</label>
+                        <div style="display: flex; gap: 8px;">
+                            <button class="btn active" id="auth-pwd-btn" style="flex: 1; justify-content: center; font-size: 11px; height: 32px; padding: 4px;">Password</button>
+                            <button class="btn" id="auth-key-btn" style="flex: 1; justify-content: center; font-size: 11px; height: 32px; padding: 4px;">SSH Key</button>
+                        </div>
+                    </div>
+
+                    <!-- Password Auth Input -->
+                    <div class="input-field" id="field-password">
+                        <label>SSH Password</label>
+                        <input type="password" class="portal-input" id="conn-pass" placeholder="Enter password (leave empty if passwordless)">
+                        <div style="display: flex; align-items: center; gap: 6px; margin-top: 4px;">
+                            <input type="checkbox" id="save-pwd-check" style="accent-color: var(--accent-primary); cursor: pointer;">
+                            <label for="save-pwd-check" style="font-size: 10px; color: var(--text-muted); cursor: pointer;">Save password (encrypted)</label>
+                        </div>
+                    </div>
+
+                    <!-- Key Auth Input -->
+                    <div class="input-field" id="field-keypath" style="display: none;">
+                        <label>Private Key Path</label>
+                        <input type="text" class="portal-input" id="conn-key" placeholder="e.g. ~/.ssh/id_rsa (leave empty for default search)">
                     </div>
                 </div>
 
-                <div class="input-field">
-                    <label>SSH Connection Target</label>
-                    <input type="text" class="portal-input" id="conn-target" value="" placeholder="username@ip_address">
-                </div>
-
-                <!-- Auth Type Toggle Panel -->
-                <div class="input-field">
-                    <label>Authentication Mode</label>
-                    <div style="display: flex; gap: 8px;">
-                        <button class="btn active" id="auth-pwd-btn" style="flex: 1; justify-content: center; font-size: 11px; height: 32px; padding: 4px;">Password</button>
-                        <button class="btn" id="auth-key-btn" style="flex: 1; justify-content: center; font-size: 11px; height: 32px; padding: 4px;">SSH Key</button>
+                <!-- Direct TCP Connection Fields -->
+                <div id="direct-conn-fields" style="display: none; flex-direction: column; gap: 14px;">
+                    <div class="input-field">
+                        <label>Host Address</label>
+                        <input type="text" class="portal-input" id="direct-host" value="" placeholder="192.168.1.100 or hostname">
                     </div>
-                </div>
-
-                <!-- Password Auth Input -->
-                <div class="input-field" id="field-password">
-                    <label>SSH Password</label>
-                    <input type="password" class="portal-input" id="conn-pass" placeholder="Enter password (leave empty if passwordless)">
-                </div>
-
-                <!-- Key Auth Input -->
-                <div class="input-field" id="field-keypath" style="display: none;">
-                    <label>Private Key Path</label>
-                    <input type="text" class="portal-input" id="conn-key" placeholder="e.g. ~/.ssh/id_rsa (leave empty for default search)">
+                    <div style="display: flex; gap: 12px;">
+                        <div class="input-field" style="flex: 1;">
+                            <label>Port</label>
+                            <input type="number" class="portal-input" id="direct-port" value="5901" style="font-family: 'JetBrains Mono', monospace; padding: 8px 12px;">
+                        </div>
+                    </div>
+                    <div class="input-field">
+                        <label>Host Password (leave empty if host uses confirm mode)</label>
+                        <input type="password" class="portal-input" id="direct-pass" placeholder="Host password">
+                    </div>
                 </div>
 
                 <div style="display: flex; gap: 12px;">
@@ -618,7 +665,7 @@
                     </div>
                 </div>
                 <button class="btn active" id="connect-btn" style="width: 100%; justify-content: center; height: 40px; margin-top: 10px; font-size: 13px;">
-                    ⚡ Establish Secure Connection
+                    ⚡ Establish Connection
                 </button>
                 <button class="btn" id="manage-connections-btn" style="width: 100%; justify-content: center; height: 34px; margin-top: 4px; font-size: 11px; color: var(--text-muted); border-color: rgba(255,255,255,0.1);">
                     Manage Saved Connections
@@ -740,7 +787,7 @@
                 <div style="background: rgba(0, 240, 255, 0.05); border: 1px solid rgba(0, 240, 255, 0.15); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 8px; margin-bottom: 4px;">
                     <div style="display: flex; justify-content: space-between; align-items: center;">
                         <span style="font-weight: 800; font-size: 13px; color: #fff; letter-spacing: 0.5px;">📺 ANTIGRAVITY REMOTE VIEWER</span>
-                        <span style="background: var(--accent-primary); color: #0b0d13; font-size: 9px; font-weight: 800; padding: 2px 8px; border-radius: 20px; letter-spacing: 0.5px; box-shadow: 0 0 10px var(--accent-glow);">v2.2.1</span>
+                        <span style="background: var(--accent-primary); color: #0b0d13; font-size: 9px; font-weight: 800; padding: 2px 8px; border-radius: 20px; letter-spacing: 0.5px; box-shadow: 0 0 10px var(--accent-glow);">v2.3.0</span>
                     </div>
                     <p style="color: var(--text-muted); margin: 0; font-size: 11px; line-height: 1.4;">
                         A sleek, high-performance remote desktop screen viewer designed specifically to stream and inject input control commands over secure, auto-tunneling SSH connections. Developed by the Antigravity Team.
@@ -916,6 +963,31 @@
             <button class="btn" id="refresh-btn">🔄 Refresh</button>
             <button class="btn" id="fs-btn">📺 Fullscreen</button>
             <button class="btn" id="help-toggle-btn">❓ Help</button>
+            <button class="btn danger" id="toolbar-disconnect-btn">🛑 Disconnect</button>
+        </div>
+    </div>
+
+    <!-- Connection Editor Modal -->
+    <div id="conn-editor-modal" style="display: none; position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(11, 13, 19, 0.85); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); z-index: 1200; align-items: center; justify-content: center;">
+        <div class="glass-panel" style="padding: 24px; width: 90%; max-width: 480px; max-height: 80vh; border-radius: 20px; box-shadow: 0 20px 60px rgba(0,0,0,0.7); display: flex; flex-direction: column; gap: 16px; position: relative;">
+            <button id="conn-editor-close" style="position: absolute; top: 16px; right: 16px; background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 16px; transition: color 0.2s;">&#x2715;</button>
+            <h3 style="color: #fff; margin: 0; font-size: 15px; letter-spacing: 0.5px; text-transform: uppercase;">Saved Connections</h3>
+            <div id="conn-editor-list" style="display: flex; flex-direction: column; gap: 10px; overflow-y: auto; padding-right: 4px; max-height: calc(80vh - 100px);">
+                <!-- Profile cards rendered by JS -->
+            </div>
+        </div>
+    </div>
+
+    <!-- Password Prompt Modal -->
+    <div id="pwd-prompt-modal" style="display: none; position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(11, 13, 19, 0.85); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); z-index: 1300; align-items: center; justify-content: center;">
+        <div class="glass-panel" style="padding: 24px; width: 90%; max-width: 400px; border-radius: 20px; box-shadow: 0 20px 60px rgba(0,0,0,0.7); display: flex; flex-direction: column; gap: 16px;">
+            <h3 style="color: #fff; margin: 0; font-size: 15px; letter-spacing: 0.5px; text-transform: uppercase;">SSH Password Required</h3>
+            <p id="pwd-prompt-msg" style="color: var(--text-muted); font-size: 12px; margin: 0; line-height: 1.4;">The server requires a password for this connection.</p>
+            <input type="password" id="pwd-prompt-input" class="portal-input" placeholder="Enter SSH password" style="width: 100%; padding: 10px 12px; font-size: 13px; box-sizing: border-box;">
+            <div style="display: flex; gap: 8px;">
+                <button class="btn" id="pwd-prompt-cancel" style="flex: 1; justify-content: center; height: 36px; font-size: 12px;">Cancel</button>
+                <button class="btn active" id="pwd-prompt-retry" style="flex: 1; justify-content: center; height: 36px; font-size: 12px;">Retry</button>
+            </div>
         </div>
     </div>
 
@@ -937,6 +1009,8 @@
         let rotation = 0; // 0, 90, 180, 270
         let scaleMode = 'fit'; // fit, fill, 1to1
         let currentProfile = null; // profile of the active/last connection
+        let cachedProfiles = null; // loaded from /history
+        let activeEncryptedPwd = null; // encrypted password for the currently loaded profile
         let zoomScale = 1.0;
         let viewOnly = false;
         let isFS = false;
@@ -983,11 +1057,18 @@
         // Form Fields
         const connTarget = document.getElementById('conn-target');
         const connPass = document.getElementById('conn-pass');
+        const savePwdCheck = document.getElementById('save-pwd-check');
         const connKey = document.getElementById('conn-key');
         const connDisp = document.getElementById('conn-disp');
         const connRot = document.getElementById('conn-rot');
         const connectBtn = document.getElementById('connect-btn');
         const disconnectBtn = document.getElementById('disconnect-btn');
+        const pwdPromptModal = document.getElementById('pwd-prompt-modal');
+        const pwdPromptInput = document.getElementById('pwd-prompt-input');
+        const pwdPromptMsg   = document.getElementById('pwd-prompt-msg');
+        const pwdPromptRetry = document.getElementById('pwd-prompt-retry');
+        const pwdPromptCancel = document.getElementById('pwd-prompt-cancel');
+        let lastConnectBody = null;
 
         // Label Info
         const logoHostLbl = document.getElementById('logo-host-lbl');
@@ -1040,6 +1121,34 @@
         let isOwner = true;
         let activeApprovalIp = null;
 
+        // Connection type tracking
+        let connectionType = 'ssh'; // 'ssh' or 'direct'
+        const connTypeSshBtn = document.getElementById('conn-type-ssh-btn');
+        const connTypeDirectBtn = document.getElementById('conn-type-direct-btn');
+        const sshConnFields = document.getElementById('ssh-conn-fields');
+        const directConnFields = document.getElementById('direct-conn-fields');
+        const directHost = document.getElementById('direct-host');
+        const directPort = document.getElementById('direct-port');
+        const directPass = document.getElementById('direct-pass');
+
+        function toggleConnectionType(type) {
+            connectionType = type;
+            if (type === 'ssh') {
+                connTypeSshBtn.classList.add('active');
+                connTypeDirectBtn.classList.remove('active');
+                sshConnFields.style.display = 'block';
+                directConnFields.style.display = 'none';
+            } else {
+                connTypeSshBtn.classList.remove('active');
+                connTypeDirectBtn.classList.add('active');
+                sshConnFields.style.display = 'none';
+                directConnFields.style.display = 'flex';
+            }
+        }
+
+        connTypeSshBtn.addEventListener('click', () => toggleConnectionType('ssh'));
+        connTypeDirectBtn.addEventListener('click', () => toggleConnectionType('direct'));
+
         // Auth toggle management
         function toggleAuthMode(mode) {
             authMode = mode;
@@ -1064,80 +1173,253 @@
             fetch('/history')
                 .then(res => res.json())
                 .then(profiles => {
-                    const container = document.getElementById('recent-profiles-container');
-                    const list = document.getElementById('recent-profiles-list');
-                    list.innerHTML = '';
+                    cachedProfiles = profiles;
                     
                     if (profiles && profiles.length > 0) {
-                        container.style.display = 'flex';
-                        
-                        // Auto-populate connection form with the most recent profile on load
-                        const lastP = profiles[0];
-                        connTarget.value = lastP.target || '';
-                        connDisp.value = lastP.display || ':0';
-                        connRot.value = lastP.rotation || '0';
-                        if (lastP.key_path) {
-                            toggleAuthMode('key');
-                            connKey.value = lastP.key_path;
-                        } else {
-                            toggleAuthMode('pwd');
-                            connPass.value = '';
-                        }
-                        if (lastP.quality) { qualitySlider.value = lastP.quality; qualityLbl.textContent = `${lastP.quality}%`; }
-                        if (lastP.fps)     { fpsSlider.value = lastP.fps;         fpsLbl.textContent = `${lastP.fps} FPS`; }
-                        if (lastP.scale_mode) {
-                            scaleMode = lastP.scale_mode;
-                            document.querySelectorAll('[data-scale]').forEach(b => b.classList.remove('active'));
-                            const scaleBtn = document.querySelector(`[data-scale="${lastP.scale_mode}"]`);
-                            if (scaleBtn) scaleBtn.classList.add('active');
-                        }
-                        
-                        profiles.forEach(p => {
-                            const chip = document.createElement('button');
-                            chip.className = 'btn';
-                            chip.style.fontSize = '11px';
-                            chip.style.padding = '4px 10px';
-                            chip.style.borderRadius = '16px';
-                            chip.style.whiteSpace = 'nowrap';
-                            chip.style.overflow = 'hidden';
-                            chip.style.textOverflow = 'ellipsis';
-                            chip.style.maxWidth = '180px';
-                            chip.textContent = p.target;
-                            
-                            chip.addEventListener('click', () => {
-                                connTarget.value = p.target;
-                                connDisp.value = p.display || ':0';
-                                connRot.value = p.rotation || '0';
-                                
-                                if (p.key_path) {
-                                    toggleAuthMode('key');
-                                    connKey.value = p.key_path;
-                                } else {
-                                    toggleAuthMode('pwd');
-                                    connPass.value = '';
-                                }
-
-                                if (p.quality) { qualitySlider.value = p.quality; qualityLbl.textContent = `${p.quality}%`; }
-                                if (p.fps)     { fpsSlider.value = p.fps;         fpsLbl.textContent = `${p.fps} FPS`; }
-                                if (p.scale_mode) {
-                                    scaleMode = p.scale_mode;
-                                    document.querySelectorAll('[data-scale]').forEach(b => b.classList.remove('active'));
-                                    const scaleBtn = document.querySelector(`[data-scale="${p.scale_mode}"]`);
-                                    if (scaleBtn) scaleBtn.classList.add('active');
-                                }
-                            });
-                            
-                            list.appendChild(chip);
-                        });
+                        document.getElementById('recent-profiles-container').style.display = 'flex';
+                        applyProfileToForm(profiles[0]);
+                        renderThumbnails();
                     } else {
-                        container.style.display = 'none';
+                        document.getElementById('recent-profiles-container').style.display = 'none';
                     }
                 })
                 .catch(err => console.error("Error loading history:", err));
         }
 
-        // SSH Connect Action
+        function sanitizeForUrl(name) {
+            return name.replace(/[@.:/ ]/g, '_');
+        }
+
+        function renderThumbnails() {
+            const container = document.getElementById('recent-thumbnails');
+            container.innerHTML = '';
+            const profiles = cachedProfiles || [];
+            const shown = [];
+            const seen = new Set();
+            for (const p of profiles) {
+                if (seen.has(p.target)) continue;
+                seen.add(p.target);
+                shown.push(p);
+                if (shown.length >= 3) break;
+            }
+            if (!shown.length) { container.style.display = 'none'; return; }
+            container.style.display = 'flex';
+
+            shown.forEach(entry => {
+                const thumbUrl = '/captures/' + sanitizeForUrl(entry.target + '_' + (entry.display || ':0')) + '.png';
+
+                const wrapper = document.createElement('div');
+                wrapper.style.cssText = 'position:relative;width:140px;height:88px;border-radius:10px;overflow:hidden;flex-shrink:0;cursor:pointer;border:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.04);';
+                wrapper.title = entry.target;
+                wrapper.addEventListener('click', () => applyProfileToForm(entry));
+                wrapper.addEventListener('dblclick', () => { applyProfileToForm(entry); connectBtn.click(); });
+
+                const led = document.createElement('div');
+                led.style.cssText = 'position:absolute;top:3px;right:3px;width:7px;height:7px;border-radius:50%;background:#555;z-index:2;border:1px solid rgba(0,0,0,0.4);transition:background 0.3s,box-shadow 0.3s;';
+                wrapper.appendChild(led);
+
+                const img = document.createElement('img');
+                img.src = thumbUrl;
+                img.alt = entry.target;
+                img.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block;';
+                img.addEventListener('error', function() {
+                    this.style.display = 'none';
+                    const ph = document.createElement('div');
+                    ph.style.cssText = 'width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;background:linear-gradient(135deg,rgba(0,240,255,0.06),rgba(255,255,255,0.02));';
+                    ph.innerHTML = '<div style="width:8px;height:8px;border-radius:50%;background:var(--accent-primary);box-shadow:0 0 8px var(--accent-primary);"></div><span style="font-size:7px;font-weight:800;letter-spacing:0.5px;color:var(--text-muted);">REMOTE</span><span style="font-size:9px;color:var(--text-muted);text-align:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:130px;">' + entry.target + '</span>';
+                    wrapper.appendChild(ph);
+                });
+                wrapper.appendChild(img);
+                container.appendChild(wrapper);
+
+                // Ping host for online/offline LED
+                fetch('/ping', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ target: entry.target })
+                })
+                .then(r => r.json())
+                .then(data => {
+                    led.style.background = data.online ? '#4caf50' : '#ff5252';
+                    led.style.boxShadow = data.online ? '0 0 4px #4caf50' : '0 0 4px #ff5252';
+                })
+                .catch(() => { led.style.background = '#ff5252'; });
+            });
+        }
+
+        function applyProfileToForm(p) {
+            connTarget.value = p.target;
+            connDisp.value = p.display || ':0';
+            connRot.value = p.rotation || '0';
+            if (p.key_path) {
+                toggleAuthMode('key');
+                connKey.value = p.key_path;
+                activeEncryptedPwd = null;
+                savePwdCheck.checked = false;
+            } else {
+                toggleAuthMode('pwd');
+                if (p.encrypted_password) {
+                    connPass.value = '';
+                    connPass.placeholder = 'Saved password will be used';
+                    activeEncryptedPwd = p.encrypted_password;
+                    savePwdCheck.checked = true;
+                } else {
+                    connPass.value = '';
+                    connPass.placeholder = 'Enter password (leave empty if passwordless)';
+                    activeEncryptedPwd = null;
+                    savePwdCheck.checked = false;
+                }
+            }
+            if (p.quality) { qualitySlider.value = p.quality; qualityLbl.textContent = `${p.quality}%`; }
+            if (p.fps)     { fpsSlider.value = p.fps;         fpsLbl.textContent = `${p.fps} FPS`; }
+            if (p.scale_mode) {
+                scaleMode = p.scale_mode;
+                document.querySelectorAll('[data-scale]').forEach(b => b.classList.remove('active'));
+                const scaleBtn = document.querySelector(`[data-scale="${p.scale_mode}"]`);
+                if (scaleBtn) scaleBtn.classList.add('active');
+            }
+        }
+
+        // When the target field changes, look up saved profile and auto-fill
+        connTarget.addEventListener('input', () => {
+            const val = connTarget.value.trim();
+            if (!val || !cachedProfiles) return;
+            const match = cachedProfiles.find(p => p.target === val);
+            if (match) applyProfileToForm(match);
+        });
+
+        // When the user manually types a password, clear saved-password mode
+        connPass.addEventListener('input', () => {
+            if (connPass.value.trim()) {
+                activeEncryptedPwd = null;
+            }
+        });
+
+        function doConnect(body) {
+            fetch('/connect', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            })
+            .then(res => res.json())
+            .then(data => {
+                if (data.status === 'ok') {
+                    step1.className = 'progress-step done';
+                    step2.className = 'progress-step active';
+                    const rot = body.rotation || 0;
+                    setTimeout(() => {
+                        step2.className = 'progress-step done';
+                        step3.className = 'progress-step active';
+                        rotation = rot;
+                        document.querySelectorAll('[data-rotate]').forEach(btn => {
+                            btn.classList.remove('active');
+                            if (parseInt(btn.dataset.rotate) === rotation) btn.classList.add('active');
+                        });
+                        currentProfile = {
+                            target: body.target,
+                            display: body.display,
+                            rotation: String(rot),
+                            quality: parseInt(qualitySlider.value),
+                            fps: parseInt(fpsSlider.value),
+                            scale_mode: scaleMode,
+                            key_path: body.key_path || ''
+                        };
+                        logoHostLbl.textContent = body.target.toUpperCase();
+                        startStream();
+                    }, 1200);
+                } else if (data.status === 'need_password') {
+                    lastConnectBody = body;
+                    pwdPromptMsg.textContent = data.message || 'SSH requires a password.';
+                    pwdPromptInput.value = '';
+                    pwdPromptModal.style.display = 'flex';
+                    setTimeout(() => pwdPromptInput.focus(), 100);
+                } else {
+                    throw new Error(data.message || 'SSH connection failure.');
+                }
+            })
+            .catch(err => {
+                step1.className = 'progress-step';
+                step2.className = 'progress-step';
+                step3.className = 'progress-step';
+                connError.textContent = err.message;
+                connError.style.display = 'block';
+                cancelBtn.style.display = 'inline-block';
+            });
+        }
+
+        // Connect Action (SSH or Direct TCP)
         connectBtn.addEventListener('click', () => {
+            if (connectionType === 'direct') {
+                // --- Direct TCP Connection ---
+                const host = directHost.value.trim();
+                const port = parseInt(directPort.value) || 5901;
+                const password = directPass.value;
+                const display = connDisp.value.trim();
+                const initRot = parseInt(connRot.value);
+
+                if (!host) {
+                    connError.textContent = "Please enter the host address.";
+                    connError.style.display = 'block';
+                    return;
+                }
+
+                portalForm.style.display = 'none';
+                portalLoading.style.display = 'flex';
+                connError.style.display = 'none';
+                cancelBtn.style.display = 'none';
+
+                step1.className = 'progress-step active';
+                step1.textContent = '🔌 Connecting to host...';
+                step2.className = 'progress-step';
+                step2.textContent = '📡 Receiving screen stream...';
+                step3.className = 'progress-step';
+                step3.textContent = '📺 Starting live screen stream...';
+
+                fetch('/connect-direct', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ host: host, port: port, password: password })
+                })
+                .then(res => res.json())
+                .then(data => {
+                    if (data.status === 'ok') {
+                        step1.className = 'progress-step done';
+                        step2.className = 'progress-step active';
+                        setTimeout(() => {
+                            step2.className = 'progress-step done';
+                            step3.className = 'progress-step active';
+                            rotation = initRot;
+                            document.querySelectorAll('[data-rotate]').forEach(btn => {
+                                btn.classList.remove('active');
+                                if (parseInt(btn.dataset.rotate) === rotation) btn.classList.add('active');
+                            });
+                            currentProfile = {
+                                target: host + ':' + port,
+                                display: display,
+                                rotation: String(initRot),
+                                quality: parseInt(qualitySlider.value),
+                                fps: parseInt(fpsSlider.value),
+                                scale_mode: scaleMode
+                            };
+                            logoHostLbl.textContent = (host + ':' + port).toUpperCase();
+                            startStream();
+                        }, 800);
+                    } else {
+                        throw new Error(data.message || 'Direct connection failed.');
+                    }
+                })
+                .catch(err => {
+                    step1.className = 'progress-step';
+                    step2.className = 'progress-step';
+                    step3.className = 'progress-step';
+                    connError.textContent = err.message;
+                    connError.style.display = 'block';
+                    cancelBtn.style.display = 'inline-block';
+                });
+                return;
+            }
+
+            // --- SSH Connection (existing logic) ---
             const target = connTarget.value.trim();
             const display = connDisp.value.trim();
             const initRot = parseInt(connRot.value);
@@ -1148,15 +1430,17 @@
                 return;
             }
 
-            // Show progress screen
             portalForm.style.display = 'none';
             portalLoading.style.display = 'flex';
             connError.style.display = 'none';
             cancelBtn.style.display = 'none';
 
             step1.className = 'progress-step active';
+            step1.textContent = '🔑 Establishing SSH connection...';
             step2.className = 'progress-step';
+            step2.textContent = '📦 Deploying screen capture agent...';
             step3.className = 'progress-step';
+            step3.textContent = '📺 Starting live screen stream...';
 
             const postBody = {
                 target: target,
@@ -1168,64 +1452,40 @@
             };
 
             if (authMode === 'pwd') {
-                postBody.password = connPass.value;
+                const manualPwd = connPass.value.trim();
+                if (!manualPwd && activeEncryptedPwd) {
+                    postBody.encrypted_password = activeEncryptedPwd;
+                } else {
+                    postBody.password = manualPwd;
+                    if (savePwdCheck.checked) postBody.save_password = true;
+                }
             } else {
                 postBody.key_path = connKey.value.trim();
             }
 
-            // Post connection parameters
-            fetch('/connect', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(postBody)
-            })
-            .then(res => res.json())
-            .then(data => {
-                if (data.status === 'ok') {
-                    step1.className = 'progress-step done';
-                    step2.className = 'progress-step active';
-                    
-                    // Connection successful on server, give it 1 second to deploy the script
-                    setTimeout(() => {
-                        step2.className = 'progress-step done';
-                        step3.className = 'progress-step active';
-                        
-                        // Set frontend rotation choice
-                        rotation = initRot;
-                        // Select correct rotation button in UI
-                        document.querySelectorAll('[data-rotate]').forEach(btn => {
-                            btn.classList.remove('active');
-                            if (parseInt(btn.dataset.rotate) === rotation) btn.classList.add('active');
-                        });
+            doConnect(postBody);
+        });
 
-                        // Record active profile for live save-back
-                        currentProfile = {
-                            target: target,
-                            display: display,
-                            rotation: String(initRot),
-                            quality: parseInt(qualitySlider.value),
-                            fps: parseInt(fpsSlider.value),
-                            scale_mode: scaleMode,
-                            key_path: authMode === 'key' ? connKey.value.trim() : ''
-                        };
+        // Password Prompt: Retry with password
+        pwdPromptRetry.addEventListener('click', () => {
+            const pwd = pwdPromptInput.value;
+            if (!pwd) { pwdPromptInput.focus(); return; }
+            pwdPromptModal.style.display = 'none';
+            const retryBody = Object.assign({}, lastConnectBody, { password: pwd });
+            doConnect(retryBody);
+        });
 
-                        // Start loading stream
-                        logoHostLbl.textContent = target.toUpperCase();
-                        startStream();
-                    }, 1200);
-                } else {
-                    throw new Error(data.message || 'SSH connection failure.');
-                }
-            })
-            .catch(err => {
-                step1.className = 'progress-step';
-                step2.className = 'progress-step';
-                step3.className = 'progress-step';
-                
-                connError.textContent = err.message;
-                connError.style.display = 'block';
-                cancelBtn.style.display = 'inline-block';
-            });
+        // Password Prompt: Cancel
+        pwdPromptCancel.addEventListener('click', () => {
+            pwdPromptModal.style.display = 'none';
+            connError.textContent = 'Connection cancelled by user.';
+            connError.style.display = 'block';
+            cancelBtn.style.display = 'inline-block';
+        });
+
+        // Enter key in password prompt triggers retry
+        pwdPromptInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') pwdPromptRetry.click();
         });
 
         // Cancel / Retry Button
@@ -1234,18 +1494,39 @@
             portalLoading.style.display = 'none';
         });
 
-        // Disconnect Session
+        // Toolbar disconnect triggers the same handler
+        document.getElementById('toolbar-disconnect-btn').addEventListener('click', () => disconnectBtn.click());
+
+        // Disconnect Session (SSH or Direct)
         disconnectBtn.addEventListener('click', () => {
-            fetch('/disconnect', { method: 'POST' })
+            const isDirect = connectionType === 'direct';
+
+            const disconnectEndpoint = isDirect ? '/disconnect-direct' : '/disconnect';
+            fetch(disconnectEndpoint, { method: 'POST' })
                 .finally(() => {
-                    // Stop reconnect monitoring
+                    // Stop reconnect monitoring (SSH only)
+                    if (!isDirect) {
+                        stopReconnectPoll();
+                        hideReconnectOverlay();
+                    }
                     isStreaming = false;
-                    stopReconnectPoll();
-                    hideReconnectOverlay();
 
                     // Close settings panel
                     settingsPanel.classList.remove('open');
                     
+                    // Capture screenshot before clearing
+                    try {
+                        if (canvas.width > 0 && canvas.height > 0 && currentProfile) {
+                            const dataUrl = canvas.toDataURL('image/png');
+                            const base64 = dataUrl.split(',')[1];
+                            fetch('/screenshot', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ target: currentProfile.target, display: currentProfile.display, image: base64 })
+                            }).catch(() => {});
+                        }
+                    } catch(e) {}
+
                     // Stop streaming image
                     streamImg.src = '';
                     
@@ -1271,8 +1552,10 @@
                     saveCurrentProfile();
                     currentProfile = null;
 
-                    // Reload connection profiles chips list
-                    loadHistory();
+                    // Reload connection profiles chips list (SSH only)
+                    if (!isDirect) {
+                        loadHistory();
+                    }
                 });
         });
 
@@ -1332,6 +1615,25 @@
             fetch('/status')
                 .then(res => res.json())
                 .then(data => {
+                    // Direct connection dropped — show portal immediately
+                    if (!data.reconnecting && !data.connected && !data.direct_connected) {
+                        stopReconnectPoll();
+                        isStreaming = false;
+                        streamImg.src = '';
+                        ctx.clearRect(0, 0, canvas.width, canvas.height);
+                        fpsValEl.textContent = '-- FPS';
+                        bwValEl.textContent = '-- KB/s';
+                        latencyValEl.textContent = '-- ms';
+                        resValEl.textContent = '-- x --';
+                        inputWarningBanner.style.display = 'none';
+                        overlay.style.opacity = '1';
+                        overlay.style.pointerEvents = 'all';
+                        portalForm.style.display = 'flex';
+                        portalLoading.style.display = 'none';
+                        loadHistory();
+                        return;
+                    }
+
                     if (data.reconnect_failed) {
                         if (!wasReconnecting) { wasReconnecting = true; showReconnectSpinner(); }
                         showReconnectFailed();
@@ -1385,6 +1687,13 @@
                 .then(data => {
                     step3.className = 'progress-step done';
                     
+                    // Set connection type based on what's active
+                    if (data.direct_connected) {
+                        connectionType = 'direct';
+                    } else if (data.connected) {
+                        connectionType = 'ssh';
+                    }
+                    
                     // Hide connection overlay with smooth transition
                     setTimeout(() => {
                         overlay.style.opacity = '0';
@@ -1412,8 +1721,10 @@
                     // Start low-latency frame fetching loop
                     fetchNextFrame();
 
-                    // Start polling for disconnect/reconnect events
-                    startReconnectPoll();
+                    // Start polling for disconnect/reconnect events (SSH only)
+                    if (data.connected) {
+                        startReconnectPoll();
+                    }
                 })
                 .catch(err => {
                     console.error("Error reading status:", err);
@@ -2212,8 +2523,14 @@
                 .then(res => res.json())
                 .then(data => {
                     isOwner = data.is_owner;
+                    const isConnected = data.connected || data.direct_connected;
+                    if (data.direct_connected) {
+                        connectionType = 'direct';
+                    } else if (data.connected) {
+                        connectionType = 'ssh';
+                    }
                     
-                    if (data.connected) {
+                    if (isConnected) {
                         if (isOwner || data.approved) {
                             overlay.style.display = 'none';
                             startStream();
@@ -2237,7 +2554,7 @@
                                 fetch('/status')
                                     .then(r => r.json())
                                     .then(statusData => {
-                                        if (statusData.connected) {
+                                        if (statusData.connected || statusData.direct_connected) {
                                             clearInterval(hostWait);
                                             guestRequestBtn.disabled = false;
                                             guestRequestBtn.textContent = '🤝 Request Screen Access';
@@ -2273,8 +2590,12 @@
                 .catch(() => { connEditorList.innerHTML = '<p style="color:#ff5252;font-size:12px;text-align:center;">Failed to load profiles.</p>'; });
         }
 
-        connEditorClose.addEventListener('click', () => { connEditorModal.style.display = 'none'; });
-        connEditorModal.addEventListener('click', (e) => { if (e.target === connEditorModal) connEditorModal.style.display = 'none'; });
+        function closeConnEditor() {
+            connEditorModal.style.display = 'none';
+            loadHistory();
+        }
+        connEditorClose.addEventListener('click', closeConnEditor);
+        connEditorModal.addEventListener('click', (e) => { if (e.target === connEditorModal) closeConnEditor(); });
         if (manageBtnEl) manageBtnEl.addEventListener('click', openConnEditor);
 
         function renderConnEditorList(profiles) {
@@ -2442,16 +2763,6 @@
         }
 
     </script>
-    <!-- Connection Editor Modal -->
-    <div id="conn-editor-modal" style="display: none; position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(11, 13, 19, 0.85); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); z-index: 1200; align-items: center; justify-content: center;">
-        <div class="glass-panel" style="padding: 24px; width: 90%; max-width: 480px; max-height: 80vh; border-radius: 20px; box-shadow: 0 20px 60px rgba(0,0,0,0.7); display: flex; flex-direction: column; gap: 16px; position: relative;">
-            <button id="conn-editor-close" style="position: absolute; top: 16px; right: 16px; background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 16px; transition: color 0.2s;">&#x2715;</button>
-            <h3 style="color: #fff; margin: 0; font-size: 15px; letter-spacing: 0.5px; text-transform: uppercase;">Saved Connections</h3>
-            <div id="conn-editor-list" style="display: flex; flex-direction: column; gap: 10px; overflow-y: auto; padding-right: 4px; max-height: calc(80vh - 100px);">
-                <!-- Profile cards rendered by JS -->
-            </div>
-        </div>
-    </div>
 
 </body>
 </html>

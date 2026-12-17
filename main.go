@@ -2,6 +2,11 @@ package main
 
 import (
 	_ "embed"
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -26,15 +31,16 @@ import (
 //go:embed index.html
 var indexHTML []byte
 
-// Connection Profile Structure (passwords strictly never stored!)
+// Connection Profile Structure (passwords encrypted at rest only!)
 type Profile struct {
-	Target    string `json:"target"`
-	Display   string `json:"display"`
-	Rotation  string `json:"rotation"`
-	KeyPath   string `json:"key_path,omitempty"`
-	Quality   int    `json:"quality,omitempty"`
-	FPS       int    `json:"fps,omitempty"`
-	ScaleMode string `json:"scale_mode,omitempty"`
+	Target            string `json:"target"`
+	Display           string `json:"display"`
+	Rotation          string `json:"rotation"`
+	KeyPath           string `json:"key_path,omitempty"`
+	Quality           int    `json:"quality,omitempty"`
+	FPS               int    `json:"fps,omitempty"`
+	ScaleMode         string `json:"scale_mode,omitempty"`
+	EncryptedPassword string `json:"encrypted_password,omitempty"`
 }
 
 // Stored parameters for automatic reconnection (in-memory only, never persisted)
@@ -65,6 +71,9 @@ type AppState struct {
 	pendingRequests     map[string]string // clientIP -> guestName
 	approvedIPs         map[string]bool   // clientIP -> true
 	tailscaleAuthURL    string
+	// Direct TCP connection state (Windows Direct mode)
+	directConn     net.Conn
+	directStop     chan struct{}
 	// Reconnection state
 	reconnecting     bool
 	reconnectFailed  bool
@@ -191,6 +200,22 @@ func (s *AppState) CleanupSSH() {
 
 	s.remoteInputEnabled = false
 	log.Println("[SSH Cleanup] Disconnected from target Raspberry Pi.")
+}
+
+// CleanupDirect tears down a direct TCP connection
+func (s *AppState) CleanupDirect() {
+	s.Lock()
+	defer s.Unlock()
+	if s.directConn != nil {
+		s.directConn.Close()
+		s.directConn = nil
+	}
+	if s.directStop != nil {
+		close(s.directStop)
+		s.directStop = nil
+	}
+	s.latestFrame = nil
+	s.remoteInputEnabled = false
 }
 
 // Read raw frames from SSH stdout capture agent
@@ -793,16 +818,17 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"connected":        state.sshClient != nil,
-		"input_enabled":    state.remoteInputEnabled,
-		"width":            state.latestWidth,
-		"height":           state.latestHeight,
-		"fps":              state.activeFPS,
-		"quality":          state.activeQuality,
-		"is_owner":         isOwner(r.RemoteAddr),
-		"approved":         approved,
-		"reconnecting":     state.reconnecting,
-		"reconnect_failed": state.reconnectFailed,
+		"connected":         state.sshClient != nil,
+		"direct_connected":  state.directConn != nil,
+		"input_enabled":     state.remoteInputEnabled,
+		"width":             state.latestWidth,
+		"height":            state.latestHeight,
+		"fps":               state.activeFPS,
+		"quality":           state.activeQuality,
+		"is_owner":          isOwner(r.RemoteAddr),
+		"approved":          approved,
+		"reconnecting":      state.reconnecting,
+		"reconnect_failed":  state.reconnectFailed,
 	})
 }
 
@@ -862,14 +888,16 @@ func handleHistory(w http.ResponseWriter, r *http.Request) {
 
 func handleConnect(w http.ResponseWriter, r *http.Request) {
 	var params struct {
-		Target    string `json:"target"`
-		Display   string `json:"display"`
-		Password  string `json:"password"`
-		KeyPath   string `json:"key_path"`
-		Quality   int    `json:"quality"`
-		FPS       int    `json:"fps"`
-		Rotation  int    `json:"rotation"`
-		ScaleMode string `json:"scale_mode"`
+		Target            string `json:"target"`
+		Display           string `json:"display"`
+		Password          string `json:"password"`
+		KeyPath           string `json:"key_path"`
+		Quality           int    `json:"quality"`
+		FPS               int    `json:"fps"`
+		Rotation          int    `json:"rotation"`
+		ScaleMode         string `json:"scale_mode"`
+		SavePassword      bool   `json:"save_password"`
+		EncryptedPassword string `json:"encrypted_password"`
 	}
 
 	log.Println("[Connect] Received /connect request")
@@ -883,6 +911,24 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[Connect] Target=%q Display=%q Quality=%d FPS=%d Rotation=%d HasPassword=%v KeyPath=%q",
 		params.Target, params.Display, params.Quality, params.FPS, params.Rotation,
 		params.Password != "", params.KeyPath)
+
+	// Save profile immediately so offline hosts still appear in history
+	prof := Profile{
+		Target:    params.Target,
+		Display:   params.Display,
+		Rotation:  strconv.Itoa(params.Rotation),
+		KeyPath:   params.KeyPath,
+		Quality:   params.Quality,
+		FPS:       params.FPS,
+		ScaleMode: params.ScaleMode,
+	}
+	if params.SavePassword && params.Password != "" {
+		enc, err := encryptPassword(params.Password)
+		if err == nil {
+			prof.EncryptedPassword = enc
+		}
+	}
+	saveHistory(prof)
 
 	state.CleanupSSH()
 
@@ -900,8 +946,15 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var authMethods []ssh.AuthMethod
-	if params.Password != "" {
-		authMethods = append(authMethods, ssh.Password(params.Password))
+	effectivePassword := params.Password
+	if effectivePassword == "" && params.EncryptedPassword != "" {
+		decrypted, err := decryptPassword(params.EncryptedPassword)
+		if err == nil {
+			effectivePassword = decrypted
+		}
+	}
+	if effectivePassword != "" {
+		authMethods = append(authMethods, ssh.Password(effectivePassword))
 		log.Println("[Connect] Auth: password")
 	}
 
@@ -935,6 +988,14 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 	client, err := ssh.Dial("tcp", host, config)
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
+		errStr := err.Error()
+		if strings.Contains(errStr, "unable to authenticate") {
+			json.NewEncoder(w).Encode(map[string]string{
+				"status":  "need_password",
+				"message": "SSH authentication failed. Please provide a password.",
+			})
+			return
+		}
 		json.NewEncoder(w).Encode(map[string]string{
 			"status":  "error",
 			"message": fmt.Sprintf("SSH connection failure: %v", err),
@@ -953,7 +1014,7 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 	state.lastParams = &reconnectParams{
 		Target:   params.Target,
 		Display:  params.Display,
-		Password: params.Password,
+		Password: effectivePassword,
 		KeyPath:  params.KeyPath,
 		Quality:  params.Quality,
 		FPS:      params.FPS,
@@ -1055,18 +1116,143 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	saveHistory(Profile{
-		Target:    params.Target,
-		Display:   params.Display,
-		Rotation:  strconv.Itoa(params.Rotation),
-		KeyPath:   params.KeyPath,
-		Quality:   params.Quality,
-		FPS:       params.FPS,
-		ScaleMode: params.ScaleMode,
-	})
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
+// readLine reads exactly one line (up to '\n') from a connection byte by byte,
+// ensuring we never consume bytes past the newline into a buffer.
+func readLine(conn net.Conn) (string, error) {
+	var buf bytes.Buffer
+	for {
+		var b [1]byte
+		_, err := conn.Read(b[:])
+		if err != nil {
+			return "", err
+		}
+		if b[0] == '\n' {
+			break
+		}
+		buf.WriteByte(b[0])
+	}
+	return buf.String(), nil
+}
+
+func handleConnectDirect(w http.ResponseWriter, r *http.Request) {
+	var params struct {
+		Host     string `json:"host"`
+		Port     int    `json:"port"`
+		Password string `json:"password"`
+	}
+
+	log.Println("[Direct] Received /connect-direct request")
+
+	if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	if params.Host == "" {
+		http.Error(w, "host required", http.StatusBadRequest)
+		return
+	}
+	if params.Port == 0 {
+		params.Port = 5901
+	}
+
+	state.CleanupDirect()
+
+	addr := net.JoinHostPort(params.Host, fmt.Sprintf("%d", params.Port))
+	log.Printf("[Direct] Connecting to %s", addr)
+	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": fmt.Sprintf("Connection failed: %v", err)})
+		return
+	}
+
+	// Send auth handshake
+	authMsg := map[string]string{"type": "auth", "password": params.Password}
+	authData, _ := json.Marshal(authMsg)
+	if _, err := fmt.Fprintf(conn, "%s\n", authData); err != nil {
+		conn.Close()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": "Failed to send auth"})
+		return
+	}
+
+	// Read auth response one line at a time (never over-consume from TCP stream)
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	line, err := readLine(conn)
+	conn.SetReadDeadline(time.Time{})
+	if err != nil {
+		conn.Close()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": "No auth response from host"})
+		return
+	}
+
+	var authResp struct {
+		Status  string `json:"status"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(line), &authResp); err != nil || authResp.Status != "ok" {
+		conn.Close()
+		msg := "Auth rejected by host"
+		if authResp.Message != "" {
+			msg = authResp.Message
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": msg})
+		return
+	}
+
+	log.Println("[Direct] Auth successful, starting frame relay")
+
+	// Store connection in state
+	state.Lock()
+	state.directConn = conn
+	state.directStop = make(chan struct{})
+	state.remoteInputEnabled = true
+	capChan := state.directStop
+	state.Unlock()
+
+	// Start frame relay goroutine (reads binary frames from TCP conn)
+	// When the connection drops unexpectedly, clean up state automatically
+	go func() {
+		state.ReadCaptureFrames(conn, capChan)
+		state.Lock()
+		if state.directConn == conn {
+			state.directConn = nil
+			state.latestFrame = nil
+			state.remoteInputEnabled = false
+		}
+		state.Unlock()
+	}()
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
+func handleInputDirect(w http.ResponseWriter, r *http.Request) {
+	state.Lock()
+	conn := state.directConn
+	state.Unlock()
+
+	if conn == nil {
+		http.Error(w, "No direct TCP connection", http.StatusBadRequest)
+		return
+	}
+
+	// Read event and write as JSON line to TCP connection
+	data, err := io.ReadAll(r.Body)
+	if err == nil {
+		line := strings.TrimSpace(strings.ReplaceAll(string(data), "\n", " ")) + "\n"
+		conn.Write([]byte(line))
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Write([]byte(`{"status": "ok"}`))
 }
 
 func handleDisconnect(w http.ResponseWriter, r *http.Request) {
@@ -1075,11 +1261,167 @@ func handleDisconnect(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(`{"status": "ok"}`))
 }
 
+func handleDisconnectDirect(w http.ResponseWriter, r *http.Request) {
+	state.CleanupDirect()
+	w.Header().Set("Content-Type", "application/json")
+	w.Write([]byte(`{"status": "ok"}`))
+}
+
+func screenshotDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return filepath.Join(os.TempDir(), ".remote_viewer_screenshots")
+	}
+	return filepath.Join(home, ".remote_viewer_screenshots")
+}
+
+func sanitizeName(name string) string {
+	return strings.NewReplacer("@", "_", ".", "_", ":", "_", "/", "_", " ", "_").Replace(name)
+}
+
+func encryptionKey() []byte {
+	data, err := os.ReadFile("/etc/machine-id")
+	if err != nil {
+		h, _ := os.Hostname()
+		data = []byte(h)
+	}
+	h := sha256.Sum256(data)
+	return h[:]
+}
+
+func encryptPassword(plaintext string) (string, error) {
+	key := encryptionKey()
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", err
+	}
+	ciphertext := gcm.Seal(nonce, nonce, []byte(plaintext), nil)
+	return base64.StdEncoding.EncodeToString(ciphertext), nil
+}
+
+func decryptPassword(encoded string) (string, error) {
+	key := encryptionKey()
+	ciphertext, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonceSize := gcm.NonceSize()
+	if len(ciphertext) < nonceSize {
+		return "", fmt.Errorf("ciphertext too short")
+	}
+	nonce, data := ciphertext[:nonceSize], ciphertext[nonceSize:]
+	plaintext, err := gcm.Open(nil, nonce, data, nil)
+	if err != nil {
+		return "", err
+	}
+	return string(plaintext), nil
+}
+
+func handleScreenshot(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Target  string `json:"target"`
+		Display string `json:"display"`
+		Image   string `json:"image"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	data, err := base64.StdEncoding.DecodeString(req.Image)
+	if err != nil {
+		http.Error(w, "invalid image data", http.StatusBadRequest)
+		return
+	}
+	safeName := sanitizeName(req.Target+"_"+req.Display) + ".png"
+	if err := os.WriteFile(filepath.Join(screenshotDir(), safeName), data, 0644); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
+func handleScreenshots(w http.ResponseWriter, r *http.Request) {
+	profiles := loadHistory()
+	type entry struct {
+		Target  string `json:"target"`
+		Display string `json:"display"`
+		URL     string `json:"url"`
+	}
+	var result []entry
+	seen := make(map[string]bool)
+	for _, p := range profiles {
+		if seen[p.Target] {
+			continue
+		}
+		seen[p.Target] = true
+		safeName := sanitizeName(p.Target+"_"+p.Display) + ".png"
+		if _, err := os.Stat(filepath.Join(screenshotDir(), safeName)); err == nil {
+			result = append(result, entry{
+				Target:  p.Target,
+				Display: p.Display,
+				URL:     "/captures/" + safeName,
+			})
+		}
+		if len(result) >= 3 {
+			break
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(result)
+}
+
+func handlePing(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Target string `json:"target"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	host := req.Target
+	if strings.Contains(host, "@") {
+		parts := strings.SplitN(host, "@", 2)
+		host = parts[1]
+	}
+	if !strings.Contains(host, ":") {
+		host = host + ":22"
+	}
+	conn, err := net.DialTimeout("tcp", host, 3*time.Second)
+	online := err == nil
+	if conn != nil {
+		conn.Close()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]bool{"online": online})
+}
+
 func handleInput(w http.ResponseWriter, r *http.Request) {
 	clientIP := getClientIP(r)
 	state.Lock()
 	approved := state.approvedIPs[clientIP] || isOwner(r.RemoteAddr)
 	stdin := state.sshInputStdin
+	directConn := state.directConn
 	state.Unlock()
 
 	if !approved {
@@ -1087,16 +1429,22 @@ func handleInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if stdin == nil {
-		http.Error(w, "Remote input simulator offline", http.StatusBadRequest)
+	// Read event
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	line := strings.TrimSpace(strings.ReplaceAll(string(data), "\n", " ")) + "\n"
 
-	// Read event and write directly into SSH stdin channel
-	data, err := io.ReadAll(r.Body)
-	if err == nil {
-		line := strings.TrimSpace(strings.ReplaceAll(string(data), "\n", " ")) + "\n"
+	// Try SSH first, then direct TCP, then error
+	if stdin != nil {
 		stdin.Write([]byte(line))
+	} else if directConn != nil {
+		directConn.Write([]byte(line))
+	} else {
+		http.Error(w, "Remote input simulator offline", http.StatusBadRequest)
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1383,9 +1731,24 @@ func freePort(preferred int) int {
 func main() {
 	portFlag := flag.Int("port", 5000, "Local Web server port")
 	noGUI := flag.Bool("no-gui", false, "Launch without native window (browser-only mode)")
+	hostFlag := flag.Bool("host", false, "Run in host mode (accept direct TCP connections)")
+	hostPortFlag := flag.Int("host-port", 5901, "Port for host mode TCP listener")
+	hostPasswordFlag := flag.String("host-password", "", "Password for host mode (empty = console confirm)")
 	flag.Parse()
 
 	port := freePort(*portFlag)
+
+	os.MkdirAll(screenshotDir(), 0755)
+
+	// Start host mode if requested (TCP listener for direct connections)
+	if *hostFlag {
+		go func() {
+			log.Printf("[Host] Starting host mode on port %d (password mode: %v)", *hostPortFlag, *hostPasswordFlag != "")
+			if err := startHost(*hostPortFlag, *hostPasswordFlag); err != nil {
+				log.Fatalf("[Host] Host mode failed: %v", err)
+			}
+		}()
+	}
 
 	// Route Handlers Configuration
 	http.HandleFunc("/", handleIndex)
@@ -1394,7 +1757,14 @@ func main() {
 	http.HandleFunc("/history", handleHistory)
 	http.HandleFunc("/connect", handleConnect)
 	http.HandleFunc("/disconnect", handleDisconnect)
+	http.HandleFunc("/screenshot", handleScreenshot)
+	http.HandleFunc("/screenshots", handleScreenshots)
+	http.Handle("/captures/", http.StripPrefix("/captures/", http.FileServer(http.Dir(screenshotDir()))))
+	http.HandleFunc("/ping", handlePing)
 	http.HandleFunc("/input", handleInput)
+	http.HandleFunc("/connect-direct", handleConnectDirect)
+	http.HandleFunc("/input-direct", handleInputDirect)
+	http.HandleFunc("/disconnect-direct", handleDisconnectDirect)
 	http.HandleFunc("/settings", handleSettings)
 	http.HandleFunc("/tailscale/status", handleTailscaleStatus)
 	http.HandleFunc("/tailscale/install", func(w http.ResponseWriter, r *http.Request) {
@@ -1409,10 +1779,12 @@ func main() {
 	http.HandleFunc("/guest/check_status", handleGuestCheckStatus)
 
 	fmt.Println("\n" + strings.Repeat("=", 60))
-	fmt.Printf(" ANTIGRAVITY SSH REMOTE VIEWER - SUCCESS (v2.2.1)\n")
+	fmt.Printf(" ANTIGRAVITY REMOTE VIEWER / HOST (v2.3.0)\n")
 	fmt.Println(strings.Repeat("=", 60))
-	fmt.Printf(" Server running locally on your laptop.\n")
-	fmt.Printf(" Port target display: %d\n", port)
+	if *hostFlag {
+		fmt.Printf(" Host mode active on port %d (password: %v)\n", *hostPortFlag, *hostPasswordFlag != "")
+	}
+	fmt.Printf(" Web UI: http://localhost:%d\n", port)
 	fmt.Printf(" Press Ctrl+C to terminate.\n")
 	fmt.Println(strings.Repeat("=", 60) + "\n")
 

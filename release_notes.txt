@@ -1,14 +1,20 @@
-# Release v2.2.1
+# Release v2.3.0
 
-Per-server settings persistence and a full connection editor UI.
+Password prompt, screenshot thumbnails, host ping, encrypted password storage, auto-populate on address input.
 
 ---
 
-## What's New in v2.2.1
+## What's New in v2.3.0
 
-* **Per-Server Settings Persistence**: Quality, FPS, scale mode, and rotation are now saved per connection profile and automatically restored when you select a saved connection. Changes made during a session (rotation, scale, quality, FPS) are written back to the profile on disconnect.
-* **Manage Saved Connections**: A new "Manage Saved Connections" button on the portal opens a glass-panel editor. Each saved profile can be edited inline (target, display, rotation, scale mode, quality, FPS, key path) or deleted. Editing a connection target/display key automatically removes the old record to avoid duplicates.
-* **scale_mode in Profile**: Scale mode (`fit` / `fill` / `1:1`) is now included in the `/connect` POST body and saved to `~/.remote_viewer_history.json`.
+* **SSH Password Prompt**: When key auth fails or the password is wrong, a glass-panel modal pops up asking for a password. Retry auto-sends the password without leaving the progress screen.
+* **Screenshot Thumbnails**: On disconnect, the current canvas frame is captured and saved. The connection portal shows up to 3 thumbnail previews (140×88) of recent hosts with a green/red LED indicator for online/offline status.
+* **Host Ping**: Each thumbnail pings its SSH port (22) via a new `/ping` endpoint and shows a live green/red status dot.
+* **Encrypted Password Storage**: A "Save password (encrypted)" checkbox persists the SSH password to disk using AES-256-GCM (key derived from machine ID). Saved passwords are auto-filled on reconnect.
+* **Auto-Fill on Address Input**: Typing a saved hostname in the target field auto-populates all form fields from the stored profile.
+* **Connection Profiles for Offline Hosts**: Attempting to connect to an unreachable host still saves the profile so it appears in history.
+* **Disconnect Button in Toolbar**: A dedicated 🛑 Disconnect button in the viewer toolbar (previously only in the settings drawer).
+* **Double-Click Thumbnail to Connect**: Double-clicking a screenshot thumbnail immediately populates the form and clicks Connect.
+* **Many internal refinements**: Refactored profile-apply logic into `applyProfileToForm()`, cached profiles in memory, connection editor modal moved before `<script>` tag, reload profiles on editor close.
 
 ---
 
