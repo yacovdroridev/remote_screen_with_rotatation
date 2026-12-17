@@ -44,7 +44,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.tag }}"
           elif [ -f .github/apt-publish-tag ]; then
-            TAG="$(tr -d '[:space:]' < .github/apt-publish-tag)"
+            TAG="$(head -n1 .github/apt-publish-tag | tr -d '[:space:]')"
           else
             TAG="${{ github.ref_name }}"
           fi
@@ -95,6 +95,7 @@ jobs:
   # Windows — NSIS installer + optional WinGet submission
   # ─────────────────────────────────────────────────────────────────────────
   windows:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, 'apt')
     name: Windows (NSIS installer + WinGet)
     runs-on: windows-latest
 
@@ -111,7 +112,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.tag }}"
           elif [ -f .github/apt-publish-tag ]; then
-            TAG="$(tr -d '[:space:]' < .github/apt-publish-tag)"
+            TAG="$(head -n1 .github/apt-publish-tag | tr -d '[:space:]')"
           else
             TAG="${{ github.ref_name }}"
           fi
@@ -165,6 +166,7 @@ jobs:
   # macOS — universal binary + Homebrew formula update
   # ─────────────────────────────────────────────────────────────────────────
   macos:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, 'apt')
     name: macOS (binary + Homebrew formula)
     runs-on: macos-latest
 
@@ -181,7 +183,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.tag }}"
           elif [ -f .github/apt-publish-tag ]; then
-            TAG="$(tr -d '[:space:]' < .github/apt-publish-tag)"
+            TAG="$(head -n1 .github/apt-publish-tag | tr -d '[:space:]')"
           else
             TAG="${{ github.ref_name }}"
           fi
