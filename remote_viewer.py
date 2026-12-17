@@ -33,6 +33,7 @@ CAPTURE_HEALTHY_RESET_FRAMES = 30  # require sustained frames before resetting r
 remote_input_enabled = False
 remote_xauthority = "~/.Xauthority"
 _capture_lock = threading.Lock()
+_connect_lock = threading.RLock()  # serialize connect/disconnect ownership of ssh_client
 
 active_display = ":0"
 active_quality = 75
@@ -359,6 +360,8 @@ def start_remote_capture(
     only_if_generation=None,
     reset_redeploy_budget=False,
     count_as_redeploy_attempt=False,
+    quality=None,
+    fps=None,
 ):
     """
     Deploy (or redeploy) the remote capture agent without clearing capture_running.
@@ -368,6 +371,7 @@ def start_remote_capture(
     (prevents a stale EOF redeploy from killing a newer settings/session capture).
     reset_redeploy_budget: True for user-driven connect/settings; False for EOF recovery.
     count_as_redeploy_attempt: EOF recovery path — increments attempt budget under the lock.
+    quality/fps: optional overrides; committed to active_* only after a successful launch.
     """
     global capture_thread, capture_channel, capture_generation, stream_healthy
     global capture_redeploy_attempts, capture_healthy_frame_streak
@@ -397,11 +401,14 @@ def start_remote_capture(
                 f"({capture_redeploy_attempts}/{CAPTURE_REDEPLOY_MAX})..."
             )
 
+        launch_quality = active_quality if quality is None else quality
+        launch_fps = active_fps if fps is None else fps
+
         print(
             f"[SSH Client] Launching remote capture agent "
-            f"(quality={active_quality}%, fps={active_fps})..."
+            f"(quality={launch_quality}%, fps={launch_fps})..."
         )
-        b64_code = get_remote_capture_code(active_display, active_quality, active_fps)
+        b64_code = get_remote_capture_code(active_display, launch_quality, launch_fps)
         cmd = (
             f"DISPLAY={active_display} XAUTHORITY={remote_xauthority} "
             f"python3 -u -c \"import base64; exec(base64.b64decode('{b64_code}').decode())\""
@@ -425,6 +432,9 @@ def start_remote_capture(
         capture_healthy_frame_streak = 0
         if reset_redeploy_budget:
             capture_redeploy_attempts = 0
+        # Commit settings only after a successful launch (avoids rollback races)
+        active_quality = launch_quality
+        active_fps = launch_fps
 
         capture_channel = c_stdout.channel
         if old_channel is not None:
@@ -658,39 +668,40 @@ def cleanup_ssh():
     global capture_running, capture_generation, stream_healthy, capture_redeploy_attempts
     global capture_healthy_frame_streak, remote_input_enabled
 
-    # 1. Stop capture reader + MJPEG client loops for this session
-    capture_running.clear()
-    capture_generation += 1
-    stream_healthy = False
-    capture_redeploy_attempts = 0
-    capture_healthy_frame_streak = 0
-    remote_input_enabled = False
+    with _connect_lock:
+        # 1. Stop capture reader + MJPEG client loops for this session
+        capture_running.clear()
+        capture_generation += 1
+        stream_healthy = False
+        capture_redeploy_attempts = 0
+        capture_healthy_frame_streak = 0
+        remote_input_enabled = False
 
-    if capture_channel is not None:
-        try:
-            capture_channel.close()
-        except Exception:
-            pass
-        capture_channel = None
+        if capture_channel is not None:
+            try:
+                capture_channel.close()
+            except Exception:
+                pass
+            capture_channel = None
 
-    # 2. Close input stream channel
-    if ssh_input_stdin:
-        try:
-            ssh_input_stdin.close()
-        except Exception:
-            pass
-        ssh_input_stdin = None
+        # 2. Close input stream channel
+        if ssh_input_stdin:
+            try:
+                ssh_input_stdin.close()
+            except Exception:
+                pass
+            ssh_input_stdin = None
 
-    # 3. Close central client socket
-    if ssh_client:
-        try:
-            ssh_client.close()
-        except Exception:
-            pass
-        ssh_client = None
+        # 3. Close central client socket
+        if ssh_client:
+            try:
+                ssh_client.close()
+            except Exception:
+                pass
+            ssh_client = None
 
-    capture_thread = None
-    print("[SSH Cleanup] Disconnected from target Raspberry Pi.")
+        capture_thread = None
+        print("[SSH Cleanup] Disconnected from target Raspberry Pi.")
 
 # Helper to check and automatically install missing remote dependencies (pyautogui, mss, Pillow)
 def verify_and_install_remote_dependencies(client, username, password):
@@ -726,107 +737,114 @@ def connect_ssh(host, username, password, key_path, display, quality, fps):
     global ssh_client, ssh_input_stdin, capture_running, capture_redeploy_attempts
     global active_display, active_quality, active_fps, remote_input_enabled, remote_xauthority
 
-    # Secure cleanup first
-    cleanup_ssh()
-
     import paramiko
 
-    active_display = display
-    active_quality = quality
-    active_fps = fps
+    # Serialize connect attempts so a slow/failed connect cannot cleanup_ssh()
+    # a newer session that already took ownership of ssh_client.
+    with _connect_lock:
+        cleanup_ssh()
 
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        active_display = display
+        active_quality = quality
+        active_fps = fps
 
-    try:
-        print(f"[SSH Client] Connecting to {username}@{host}...")
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
 
-        # Determine Authentication Method
-        if key_path:
-            # Custom Private Key file authentication
-            abs_key_path = os.path.expanduser(key_path)
-            print(f"[SSH Client] Authenticating using custom private key: {abs_key_path}")
-            client.connect(host, username=username, key_filename=abs_key_path, timeout=10)
+        try:
+            print(f"[SSH Client] Connecting to {username}@{host}...")
 
-        elif password:
-            # Password authentication
-            print("[SSH Client] Authenticating using password...")
-            client.connect(host, username=username, password=password, timeout=10)
+            # Determine Authentication Method
+            if key_path:
+                # Custom Private Key file authentication
+                abs_key_path = os.path.expanduser(key_path)
+                print(f"[SSH Client] Authenticating using custom private key: {abs_key_path}")
+                client.connect(host, username=username, key_filename=abs_key_path, timeout=10)
 
-        else:
-            # Passwordless: Search default keys (~/.ssh/id_rsa, etc.) and active SSH Agent
-            print("[SSH Client] Attempting passwordless default SSH keys & SSH Agent search...")
-            client.connect(host, username=username, allow_agent=True, look_for_keys=True, timeout=10)
+            elif password:
+                # Password authentication
+                print("[SSH Client] Authenticating using password...")
+                client.connect(host, username=username, password=password, timeout=10)
 
-        # Connection established, store client
-        ssh_client = client
+            else:
+                # Passwordless: Search default keys (~/.ssh/id_rsa, etc.) and active SSH Agent
+                print("[SSH Client] Attempting passwordless default SSH keys & SSH Agent search...")
+                client.connect(host, username=username, allow_agent=True, look_for_keys=True, timeout=10)
 
-        # Start capture event flag (MJPEG clients may attach after this)
-        capture_running.set()
-        capture_redeploy_attempts = 0
+            # Connection established, store client
+            ssh_client = client
 
-        # Auto-verify and install remote dependencies
-        verify_and_install_remote_dependencies(client, username, password)
+            # Start capture event flag (MJPEG clients may attach after this)
+            capture_running.set()
+            capture_redeploy_attempts = 0
 
-        # Detect correct Xauthority path dynamically on the remote system (e.g., GDM vs home directory)
-        _, stdout_xauth, _ = client.exec_command(
-            "if [ -f /run/user/$(id -u)/gdm/Xauthority ]; then echo /run/user/$(id -u)/gdm/Xauthority; else echo ~/.Xauthority; fi"
-        )
-        remote_xauthority = stdout_xauth.read().decode().strip()
-        if not remote_xauthority:
-            home_dir = f"/home/{username}" if username != "root" else "/root"
-            remote_xauthority = f"{home_dir}/.Xauthority"
-        print(f"[SSH Client] Dynamic Xauthority resolved to: {remote_xauthority}")
+            # Auto-verify and install remote dependencies
+            verify_and_install_remote_dependencies(client, username, password)
 
-        # 1. Verify remote pyautogui dependency
-        print("[SSH Client] Verifying remote pyautogui dependency...")
-        _, stdout_chk, _ = client.exec_command(
-            f"DISPLAY={display} XAUTHORITY={remote_xauthority} python3 -c 'import pyautogui'"
-        )
-        exit_status = stdout_chk.channel.recv_exit_status()
-
-        if exit_status != 0:
-            print("[Warning] 'pyautogui' was not found on the remote host.")
-            print("Remote mouse and keyboard control will be disabled.")
-            remote_input_enabled = False
-            ssh_input_stdin = None
-        else:
-            # 2. Boot persistent pyautogui input session
-            print("[SSH Client] Booting remote persistent pyautogui session...")
-            b64_input_code = get_remote_input_code()
-            input_cmd = (
-                f"DISPLAY={display} XAUTHORITY={remote_xauthority} "
-                f"python3 -u -c \"import base64; exec(base64.b64decode('{b64_input_code}').decode())\""
+            # Detect correct Xauthority path dynamically on the remote system (e.g., GDM vs home directory)
+            _, stdout_xauth, _ = client.exec_command(
+                "if [ -f /run/user/$(id -u)/gdm/Xauthority ]; then echo /run/user/$(id -u)/gdm/Xauthority; else echo ~/.Xauthority; fi"
             )
-            stdin, stdout, stderr = client.exec_command(input_cmd)
-            ssh_input_stdin = stdin
-            remote_input_enabled = True
+            remote_xauthority = stdout_xauth.read().decode().strip()
+            if not remote_xauthority:
+                home_dir = f"/home/{username}" if username != "root" else "/root"
+                remote_xauthority = f"{home_dir}/.Xauthority"
+            print(f"[SSH Client] Dynamic Xauthority resolved to: {remote_xauthority}")
 
-            # Start background thread to output remote input errors to laptop console
-            t_err = threading.Thread(
-                target=remote_input_stderr_reader,
-                args=(stderr, capture_running),
-                daemon=True,
+            # 1. Verify remote pyautogui dependency
+            print("[SSH Client] Verifying remote pyautogui dependency...")
+            _, stdout_chk, _ = client.exec_command(
+                f"DISPLAY={display} XAUTHORITY={remote_xauthority} python3 -c 'import pyautogui'"
             )
-            t_err.start()
+            exit_status = stdout_chk.channel.recv_exit_status()
 
-        # 3. Deploy unbuffered Python capture agent (does not clear capture_running)
-        if not start_remote_capture(client, reset_redeploy_budget=True):
+            if exit_status != 0:
+                print("[Warning] 'pyautogui' was not found on the remote host.")
+                print("Remote mouse and keyboard control will be disabled.")
+                remote_input_enabled = False
+                ssh_input_stdin = None
+            else:
+                # 2. Boot persistent pyautogui input session
+                print("[SSH Client] Booting remote persistent pyautogui session...")
+                b64_input_code = get_remote_input_code()
+                input_cmd = (
+                    f"DISPLAY={display} XAUTHORITY={remote_xauthority} "
+                    f"python3 -u -c \"import base64; exec(base64.b64decode('{b64_input_code}').decode())\""
+                )
+                stdin, stdout, stderr = client.exec_command(input_cmd)
+                ssh_input_stdin = stdin
+                remote_input_enabled = True
+
+                # Start background thread to output remote input errors to laptop console
+                t_err = threading.Thread(
+                    target=remote_input_stderr_reader,
+                    args=(stderr, capture_running),
+                    daemon=True,
+                )
+                t_err.start()
+
+            # 3. Deploy unbuffered Python capture agent (does not clear capture_running)
+            if not start_remote_capture(
+                client,
+                reset_redeploy_budget=True,
+                quality=quality,
+                fps=fps,
+            ):
+                cleanup_ssh()
+                return False, "SSH connected but failed to start the remote capture agent."
+
+            print("[SSH Client] Secure tunneling initialized successfully!")
+            return True, "ok"
+
+        except paramiko.AuthenticationException:
             cleanup_ssh()
-            return False, "SSH connected but failed to start the remote capture agent."
-
-        print("[SSH Client] Secure tunneling initialized successfully!")
-        return True, "ok"
-
-    except paramiko.AuthenticationException:
-        cleanup_ssh()
-        return False, "SSH Authentication failed: Key file invalid, password incorrect, or public key rejected."
-    except socket.timeout:
-        cleanup_ssh()
-        return False, "Connection timeout: Host unreachable or offline."
-    except Exception as e:
-        cleanup_ssh()
-        return False, f"Connection failure: {str(e)}"
+            return False, "SSH Authentication failed: Key file invalid, password incorrect, or public key rejected."
+        except socket.timeout:
+            cleanup_ssh()
+            return False, "Connection timeout: Host unreachable or offline."
+        except Exception as e:
+            cleanup_ssh()
+            return False, f"Connection failure: {str(e)}"
 
 # HTTP Server Request Handler
 class StreamingHandler(BaseHTTPRequestHandler):
@@ -1069,10 +1087,8 @@ class StreamingHandler(BaseHTTPRequestHandler):
             body = self.rfile.read(content_length)
             settings = json.loads(body.decode())
             
-            prev_quality = active_quality
-            prev_fps = active_fps
-            desired_quality = prev_quality
-            desired_fps = prev_fps
+            desired_quality = active_quality
+            desired_fps = active_fps
 
             if "quality" in settings:
                 desired_quality = max(10, min(100, int(settings["quality"])))
@@ -1081,24 +1097,24 @@ class StreamingHandler(BaseHTTPRequestHandler):
 
             # If settings updated, redeploy remote capture WITHOUT clearing capture_running
             # so active MJPEG /stream clients are not disconnected (avoids UI reconnect storms).
-            if desired_quality != prev_quality or desired_fps != prev_fps:
+            # quality/fps are passed into start_remote_capture and committed only on success.
+            if desired_quality != active_quality or desired_fps != active_fps:
                 print(
                     f"[Server] Dynamic remote agent update: "
                     f"Quality={desired_quality}%, FPS={desired_fps}"
                 )
-                # Apply desired values only for the launch attempt; roll back on failure
-                # so /status does not claim settings the live capture is not using.
-                active_quality = desired_quality
-                active_fps = desired_fps
                 try:
-                    ok = start_remote_capture(ssh_client, reset_redeploy_budget=True)
+                    ok = start_remote_capture(
+                        ssh_client,
+                        reset_redeploy_budget=True,
+                        quality=desired_quality,
+                        fps=desired_fps,
+                    )
                 except Exception as e:
                     print(f"[Server] Failed to redeploy capture agent: {e}")
                     ok = False
 
                 if not ok:
-                    active_quality = prev_quality
-                    active_fps = prev_fps
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()

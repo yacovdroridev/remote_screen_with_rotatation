@@ -1794,6 +1794,17 @@
             settingsDebounceTimer = setTimeout(updateServerSettings, SETTINGS_DEBOUNCE_MS);
         }
 
+        function syncSettingsSliders(quality, fps) {
+            if (typeof quality === 'number' && !Number.isNaN(quality)) {
+                qualitySlider.value = quality;
+                qualityLbl.textContent = `${quality}%`;
+            }
+            if (typeof fps === 'number' && !Number.isNaN(fps)) {
+                fpsSlider.value = fps;
+                fpsLbl.textContent = `${fps} FPS`;
+            }
+        }
+
         function updateServerSettings() {
             settingsDebounceTimer = null;
             fetch('/settings', {
@@ -1803,7 +1814,21 @@
                     quality: parseInt(qualitySlider.value),
                     fps: parseInt(fpsSlider.value)
                 })
-            }).catch(err => console.error("Error updating settings:", err));
+            })
+            .then(res => res.json())
+            .then(data => {
+                // Keep sliders aligned with the live capture settings (including rollback on error)
+                if (data && (data.quality != null || data.fps != null)) {
+                    syncSettingsSliders(
+                        data.quality != null ? parseInt(data.quality, 10) : undefined,
+                        data.fps != null ? parseInt(data.fps, 10) : undefined
+                    );
+                }
+                if (data && data.status === 'error') {
+                    console.error(data.message || 'Settings update failed');
+                }
+            })
+            .catch(err => console.error("Error updating settings:", err));
         }
 
         // View Only Mode
