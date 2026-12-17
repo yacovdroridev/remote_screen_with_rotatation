@@ -1646,6 +1646,15 @@
                         return;
                     }
 
+                    // Direct TCP is independent of SSH reconnect state.
+                    if (data.direct_connected) {
+                        if (wasReconnecting) {
+                            wasReconnecting = false;
+                            hideReconnectOverlay();
+                        }
+                        return;
+                    }
+
                     if (data.reconnect_failed) {
                         if (!wasReconnecting) { wasReconnecting = true; showReconnectSpinner(); }
                         showReconnectFailed();
@@ -1726,6 +1735,19 @@
                     .then(res => res.json())
                     .then(data => {
                         if (!isStreaming) return;
+                        // Direct frames continue even if an SSH reconnect flag is leftover.
+                        if (data.direct_connected) {
+                            if (wasReconnecting) {
+                                wasReconnecting = false;
+                                hideReconnectOverlay();
+                            }
+                            if (data.stream_healthy === false) {
+                                document.getElementById('status-val').textContent = 'Capture Recovering…';
+                                document.getElementById('status-val').style.color = '#ffc107';
+                            }
+                            fetchNextFrame();
+                            return;
+                        }
                         if (data.reconnect_failed) {
                             wasReconnecting = true;
                             showReconnectSpinner();
@@ -1790,6 +1812,10 @@
                     if (!isStreaming) return;
                     // Direct mode is independent of SSH reconnect flag.
                     if (data.direct_connected) {
+                        if (wasReconnecting) {
+                            wasReconnecting = false;
+                            hideReconnectOverlay();
+                        }
                         // fall through to normal stream setup
                     } else if (data.reconnecting && !data.connected) {
                         // Finish portal→viewer handoff, then wait on reconnect overlay.
