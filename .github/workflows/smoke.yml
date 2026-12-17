@@ -1,0 +1,11 @@
+name: Smoke
+on:
+  push:
+    paths:
+      - '.github/workflows/smoke.yml'
+      - '.github/smoke-ping'
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hello-from-smoke && uname -a
