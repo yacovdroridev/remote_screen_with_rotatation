@@ -1646,8 +1646,9 @@
                         return;
                     }
 
-                    // Direct TCP is independent of SSH reconnect state.
-                    if (data.direct_connected) {
+                    // Only suppress SSH reconnect UI when *this* viewer session is Direct.
+                    // Server may still report direct_connected while SSH owns the stream.
+                    if (connectionType === 'direct') {
                         if (wasReconnecting) {
                             wasReconnecting = false;
                             hideReconnectOverlay();
@@ -1735,8 +1736,8 @@
                     .then(res => res.json())
                     .then(data => {
                         if (!isStreaming) return;
-                        // Direct frames continue even if an SSH reconnect flag is leftover.
-                        if (data.direct_connected) {
+                        // Direct viewer sessions ignore SSH reconnect flags.
+                        if (connectionType === 'direct' && data.direct_connected) {
                             if (wasReconnecting) {
                                 wasReconnecting = false;
                                 hideReconnectOverlay();
@@ -1810,13 +1811,15 @@
                 .then(res => res.json())
                 .then(data => {
                     if (!isStreaming) return;
-                    // Direct mode is independent of SSH reconnect flag.
-                    if (data.direct_connected) {
+                    // Prefer the viewer's connection mode over raw server flags:
+                    // SSH reconnect must still run when connectionType is ssh, even if a
+                    // leftover Direct TCP socket is also open.
+                    if (data.direct_connected && (connectionType === 'direct' || !data.connected)) {
                         if (wasReconnecting) {
                             wasReconnecting = false;
                             hideReconnectOverlay();
                         }
-                        // fall through to normal stream setup
+                        // fall through to normal stream setup (sets connectionType=direct)
                     } else if (data.reconnecting && !data.connected) {
                         // Finish portal→viewer handoff, then wait on reconnect overlay.
                         step3.className = 'progress-step done';
