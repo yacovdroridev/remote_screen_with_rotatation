@@ -160,13 +160,6 @@ jobs:
       # Requires a PAT (with repo scope on your winget-pkgs fork) stored as
       # the WINGET_TOKEN secret. The initial PR still needs Microsoft review;
       # subsequent update PRs are usually auto-merged within minutes.
-      - name: Submit to WinGet
-        if: ${{ secrets.WINGET_TOKEN != '' }}
-        uses: vedantmgoyal9/winget-releaser@v2
-        with:
-          identifier: Antigravity.RemoteViewer
-          token: ${{ secrets.WINGET_TOKEN }}
-          installers-regex: 'AntigravityRemoteViewer-v.*-Setup\.exe$'
 
   # ─────────────────────────────────────────────────────────────────────────
   # macOS — universal binary + Homebrew formula update
