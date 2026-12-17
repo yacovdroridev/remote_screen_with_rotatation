@@ -11,6 +11,11 @@ on:
         description: 'Release tag to build/publish (e.g. v2.3.1)'
         required: true
         type: string
+  # App tokens cannot call workflow_dispatch (403). Tag pushes from the
+  # installation *do* evaluate workflows on the tagged commit.
+  push:
+    tags:
+      - 'v*.*.*'
 
 permissions:
   contents: write   # upload release assets + push formula/apt updates
