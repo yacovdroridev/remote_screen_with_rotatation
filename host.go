@@ -127,11 +127,15 @@ func relayInput(r *bufio.Reader, w io.WriteCloser) {
 
 func runPythonCapture(w io.WriteCloser) {
 	defer w.Close()
-	code := getRemoteCaptureCode("", 75, 15)
+	preferWayland := os.Getenv("WAYLAND_DISPLAY") != "" ||
+		strings.EqualFold(os.Getenv("XDG_SESSION_TYPE"), "wayland")
+	code := getRemoteCaptureCode(os.Getenv("DISPLAY"), 75, 15, preferWayland)
 	cmd := exec.Command("python3", "-u", "-c",
 		fmt.Sprintf("import base64,sys; exec(base64.b64decode('%s').decode())", code))
 	cmd.Stdout = w
 	cmd.Stderr = os.Stderr
+	// Inherit WAYLAND_DISPLAY / XDG_RUNTIME_DIR from the host desktop session.
+	cmd.Env = os.Environ()
 	if err := cmd.Run(); err != nil {
 		log.Printf("[Host] Capture exited: %v", err)
 	}

@@ -85,6 +85,9 @@ type AppState struct {
 	activeFPS                 int
 	remoteInputEnabled        bool
 	remoteXauthority          string
+	remoteWaylandDisplay      string            // e.g. wayland-0; empty if X11-only
+	remoteXDGRuntimeDir       string            // e.g. /run/user/1000
+	remoteSessionType         string            // wayland / x11 / ""
 	pendingRequests           map[string]string // clientIP -> guestName
 	approvedIPs               map[string]bool   // clientIP -> true
 	tailscaleAuthURL          string
@@ -131,6 +134,163 @@ func getClientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// shellSingleQuote wraps s for safe use in a remote shell command.
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// buildRemoteDisplayEnv builds DISPLAY/XAUTHORITY plus Wayland vars for SSH-launched agents.
+func buildRemoteDisplayEnv(display, xauth, wayland, runtimeDir string) string {
+	parts := []string{
+		"DISPLAY=" + shellSingleQuote(display),
+		"XAUTHORITY=" + shellSingleQuote(xauth),
+	}
+	if runtimeDir != "" {
+		parts = append(parts, "XDG_RUNTIME_DIR="+shellSingleQuote(runtimeDir))
+	}
+	if wayland != "" {
+		parts = append(parts, "WAYLAND_DISPLAY="+shellSingleQuote(wayland))
+	}
+	return strings.Join(parts, " ")
+}
+
+// remoteGraphicalEnv holds probed remote display/session environment.
+type remoteGraphicalEnv struct {
+	Xauthority     string
+	WaylandDisplay string
+	XDGRuntimeDir  string
+	SessionType    string
+}
+
+// resolveRemoteGraphicalEnv probes Xauthority and Wayland session env over SSH.
+// SSH logins do not inherit the graphical seat's WAYLAND_DISPLAY / XDG_RUNTIME_DIR,
+// which causes grim to fail with "failed to create display".
+func resolveRemoteGraphicalEnv(client *ssh.Client, username string) remoteGraphicalEnv {
+	env := remoteGraphicalEnv{}
+	sess, err := client.NewSession()
+	if err != nil {
+		env.Xauthority = defaultXauthorityPath(username)
+		return env
+	}
+	defer sess.Close()
+
+	// Single remote script: KEY=value lines. Prefer desktop-process environ, then sockets.
+	script := `set +e
+UID_NUM=$(id -u)
+UNAME=$(id -un)
+RUNTIME="/run/user/${UID_NUM}"
+echo "XDG_RUNTIME_DIR=${RUNTIME}"
+
+XA=""
+if [ -f "${RUNTIME}/gdm/Xauthority" ]; then XA="${RUNTIME}/gdm/Xauthority"
+elif [ -f "$HOME/.Xauthority" ]; then XA="$HOME/.Xauthority"
+fi
+echo "XAUTHORITY=${XA}"
+
+WD=""
+# Prefer WAYLAND_DISPLAY from a live process owned by this user
+for pid in $(ps -u "$UNAME" -o pid= 2>/dev/null | head -n 80); do
+  val=$(tr '\0' '\n' < /proc/$pid/environ 2>/dev/null | sed -n 's/^WAYLAND_DISPLAY=//p' | head -n 1)
+  if [ -n "$val" ]; then WD="$val"; break; fi
+done
+# Fallback: first wayland-* socket in the runtime dir
+if [ -z "$WD" ] && [ -d "$RUNTIME" ]; then
+  for s in "$RUNTIME"/wayland-?; do
+    if [ -S "$s" ]; then WD=$(basename "$s"); break; fi
+  done
+fi
+echo "WAYLAND_DISPLAY=${WD}"
+
+ST=""
+SID=$(loginctl list-sessions --no-legend 2>/dev/null | awk -v u="$UNAME" '$3==u {print $1; exit}')
+if [ -n "$SID" ]; then
+  ST=$(loginctl show-session "$SID" -p Type --value 2>/dev/null)
+fi
+if [ -z "$ST" ] && [ -n "$WD" ]; then ST=wayland; fi
+echo "XDG_SESSION_TYPE=${ST}"
+`
+	out, err := sess.Output(script)
+	if err != nil {
+		log.Printf("[SSH Client] Graphical env probe failed: %v", err)
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		val = strings.TrimSpace(val)
+		switch key {
+		case "XAUTHORITY":
+			env.Xauthority = val
+		case "XDG_RUNTIME_DIR":
+			env.XDGRuntimeDir = val
+		case "WAYLAND_DISPLAY":
+			env.WaylandDisplay = val
+		case "XDG_SESSION_TYPE":
+			env.SessionType = strings.ToLower(val)
+		}
+	}
+	if env.Xauthority == "" {
+		env.Xauthority = defaultXauthorityPath(username)
+	}
+	if env.WaylandDisplay != "" || env.SessionType == "wayland" {
+		log.Printf("[SSH Client] Remote graphical env: session=%q WAYLAND_DISPLAY=%q XDG_RUNTIME_DIR=%q XAUTHORITY=%q",
+			env.SessionType, env.WaylandDisplay, env.XDGRuntimeDir, env.Xauthority)
+	} else {
+		log.Printf("[SSH Client] Remote graphical env: session=%q (no Wayland socket) XAUTHORITY=%q",
+			env.SessionType, env.Xauthority)
+	}
+	return env
+}
+
+func defaultXauthorityPath(username string) string {
+	if username == "root" {
+		return "/root/.Xauthority"
+	}
+	return fmt.Sprintf("/home/%s/.Xauthority", username)
+}
+
+// ensureRemoteGrim installs grim when Wayland capture is needed and grim is missing.
+func ensureRemoteGrim(client *ssh.Client, password string, wayland bool) {
+	if !wayland {
+		return
+	}
+	sess, err := client.NewSession()
+	if err != nil {
+		return
+	}
+	err = sess.Run("command -v grim >/dev/null 2>&1")
+	sess.Close()
+	if err == nil {
+		return
+	}
+	log.Println("[SSH Client] Wayland session detected but grim missing; installing via apt...")
+	sess2, err := client.NewSession()
+	if err != nil {
+		return
+	}
+	defer sess2.Close()
+	var aptCmd string
+	if password != "" {
+		escaped := strings.ReplaceAll(password, "'", `'\''`)
+		aptCmd = fmt.Sprintf(
+			"echo '%s' | sudo -S apt-get update && echo '%s' | sudo -S apt-get install -y grim",
+			escaped, escaped,
+		)
+	} else {
+		aptCmd = "sudo -n apt-get update && sudo -n apt-get install -y grim"
+	}
+	if err := sess2.Run(aptCmd); err != nil {
+		log.Printf("[SSH Client] apt install grim failed: %v (install manually: sudo apt install grim)", err)
+		return
+	}
+	log.Println("[SSH Client] grim installed successfully.")
 }
 
 // Load connection history profiles from file
@@ -227,6 +387,10 @@ func (s *AppState) CleanupSSH() {
 	}
 
 	s.remoteInputEnabled = false
+	s.remoteXauthority = ""
+	s.remoteWaylandDisplay = ""
+	s.remoteXDGRuntimeDir = ""
+	s.remoteSessionType = ""
 	log.Println("[SSH Cleanup] Disconnected from target Raspberry Pi.")
 }
 
@@ -304,6 +468,9 @@ func (s *AppState) startRemoteCapture(
 
 	disp := s.activeDisplay
 	xauth := s.remoteXauthority
+	wayland := s.remoteWaylandDisplay
+	runtimeDir := s.remoteXDGRuntimeDir
+	preferWayland := wayland != "" || s.remoteSessionType == "wayland"
 	if quality <= 0 {
 		quality = s.activeQuality
 	}
@@ -313,8 +480,8 @@ func (s *AppState) startRemoteCapture(
 	launchQuality, launchFPS := quality, fps
 	s.Unlock()
 
-	log.Printf("[SSH Client] Launching remote capture agent (q=%d fps=%d launch=%d)...",
-		launchQuality, launchFPS, myLaunchID)
+	log.Printf("[SSH Client] Launching remote capture agent (q=%d fps=%d launch=%d wayland=%q)...",
+		launchQuality, launchFPS, myLaunchID, wayland)
 	capSess, err := client.NewSession()
 	if err != nil {
 		log.Printf("[SSH Client] Capture launch failed (keeping prior generation if any): %v", err)
@@ -325,10 +492,11 @@ func (s *AppState) startRemoteCapture(
 		s.Unlock()
 		return err
 	}
-	b64Cap := getRemoteCaptureCode(disp, launchQuality, launchFPS)
+	b64Cap := getRemoteCaptureCode(disp, launchQuality, launchFPS, preferWayland)
+	envPrefix := buildRemoteDisplayEnv(disp, xauth, wayland, runtimeDir)
 	runCmd := fmt.Sprintf(
-		"DISPLAY=%s XAUTHORITY=%s python3 -u -c \"import base64; exec(base64.b64decode('%s').decode())\"",
-		disp, xauth, b64Cap,
+		"%s python3 -u -c \"import base64; exec(base64.b64decode('%s').decode())\"",
+		envPrefix, b64Cap,
 	)
 	stdout, errOut := capSess.StdoutPipe()
 	if errOut != nil {
@@ -661,24 +829,25 @@ func (s *AppState) doReconnect(p *reconnectParams, stopChan chan struct{}) error
 	default:
 	}
 
-	// Resolve Xauthority
-	xauth := ""
-	xauthSess, err := client.NewSession()
-	if err == nil {
-		out, _ := xauthSess.Output("if [ -f /run/user/$(id -u)/gdm/Xauthority ]; then echo /run/user/$(id -u)/gdm/Xauthority; else echo ~/.Xauthority; fi")
-		xauth = strings.TrimSpace(string(out))
-		xauthSess.Close()
-	}
-	if xauth == "" {
-		if username == "root" {
-			xauth = "/root/.Xauthority"
-		} else {
-			xauth = fmt.Sprintf("/home/%s/.Xauthority", username)
-		}
+	gEnv := resolveRemoteGraphicalEnv(client, username)
+	xauth := gEnv.Xauthority
+	ensureRemoteGrim(client, p.Password, gEnv.WaylandDisplay != "" || gEnv.SessionType == "wayland")
+
+	// Probe/grim can block for a while; re-check cancel before mutating shared state.
+	select {
+	case <-stopChan:
+		client.Close()
+		return fmt.Errorf("cancelled")
+	default:
 	}
 
 	// Tear down previous session cleanly (without clearing lastParams or reconnectStop)
 	s.Lock()
+	if s.reconnectStop != stopChan {
+		s.Unlock()
+		client.Close()
+		return fmt.Errorf("cancelled")
+	}
 	if s.captureSession != nil {
 		close(s.captureSession)
 		s.captureSession = nil
@@ -702,6 +871,9 @@ func (s *AppState) doReconnect(p *reconnectParams, stopChan chan struct{}) error
 	s.activeQuality = p.Quality
 	s.activeFPS = p.FPS
 	s.remoteXauthority = xauth
+	s.remoteWaylandDisplay = gEnv.WaylandDisplay
+	s.remoteXDGRuntimeDir = gEnv.XDGRuntimeDir
+	s.remoteSessionType = gEnv.SessionType
 	s.reconnecting = true
 	s.reconnectFailed = false
 	kaStop := s.reconnectStop
@@ -710,11 +882,13 @@ func (s *AppState) doReconnect(p *reconnectParams, stopChan chan struct{}) error
 	// Start SSH keepalive for the newly reconnected session
 	go s.startSSHKeepalive(client, kaStop)
 
+	envPrefix := buildRemoteDisplayEnv(p.Display, xauth, gEnv.WaylandDisplay, gEnv.XDGRuntimeDir)
+
 	// Re-check pyautogui and start input agent
 	chkSess, err := client.NewSession()
 	inputEnabled := false
 	if err == nil {
-		chkCmd := fmt.Sprintf("DISPLAY=%s XAUTHORITY=%s python3 -c 'import pyautogui'", p.Display, xauth)
+		chkCmd := envPrefix + " python3 -c 'import pyautogui'"
 		if errRun := chkSess.Run(chkCmd); errRun == nil {
 			inputEnabled = true
 		}
@@ -724,7 +898,7 @@ func (s *AppState) doReconnect(p *reconnectParams, stopChan chan struct{}) error
 		inSess, err := client.NewSession()
 		if err == nil {
 			b64Input := getRemoteInputCode()
-			runCmd := fmt.Sprintf("DISPLAY=%s XAUTHORITY=%s python3 -u -c \"import base64; exec(base64.b64decode('%s').decode())\"", p.Display, xauth, b64Input)
+			runCmd := fmt.Sprintf("%s python3 -u -c \"import base64; exec(base64.b64decode('%s').decode())\"", envPrefix, b64Input)
 			stdin, errIn := inSess.StdinPipe()
 			if errIn == nil {
 				s.Lock()
@@ -810,9 +984,18 @@ func (s *AppState) doReconnect(p *reconnectParams, stopChan chan struct{}) error
 	return nil
 }
 
-func getRemoteCaptureCode(display string, quality, fps int) string {
-	code := fmt.Sprintf(`import os, sys, time, io
+func getRemoteCaptureCode(display string, quality, fps int, preferWayland bool) string {
+	// Escape display for embedding in the remote Python source string literal.
+	dispEsc := strings.ReplaceAll(display, `\`, `\\`)
+	dispEsc = strings.ReplaceAll(dispEsc, `'`, `\'`)
+	prefer := "False"
+	if preferWayland {
+		prefer = "True"
+	}
+	code := fmt.Sprintf(`import os, sys, time, io, subprocess
 os.environ['DISPLAY'] = '%s'
+prefer_wayland = %s
+# Keep WAYLAND_DISPLAY / XDG_RUNTIME_DIR from the SSH launch env (required for grim).
 try:
     import mss
     sct = mss.mss()
@@ -822,8 +1005,52 @@ except Exception as e:
     sct = None
 from PIL import Image
 
+def try_grim():
+    res = subprocess.run(['grim', '-'], capture_output=True)
+    if res.returncode == 0 and res.stdout:
+        return Image.open(io.BytesIO(res.stdout))
+    err = (res.stderr or b'').decode('utf-8', 'replace').strip()
+    if err:
+        sys.stderr.write(f"[Remote Capture Error] grim failed code {res.returncode}: {err}\n")
+    else:
+        sys.stderr.write(f"[Remote Capture Error] grim failed code {res.returncode}\n")
+    sys.stderr.flush()
+    return None
+
+def try_mss():
+    if not sct:
+        return None
+    try:
+        if not sct.monitors:
+            raise Exception("sct.monitors list is empty")
+        monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+        sct_img = sct.grab(monitor)
+        return Image.frombytes('RGB', sct_img.size, sct_img.bgra, 'raw', 'BGRX')
+    except Exception as e:
+        sys.stderr.write(f"[Remote Capture Error] mss grab failed: {e}\n")
+        sys.stderr.flush()
+        return None
+
+def try_imagegrab():
+    try:
+        from PIL import ImageGrab
+        return ImageGrab.grab()
+    except Exception as e:
+        sys.stderr.write(f"[Remote Capture Error] ImageGrab grab failed: {e}\n")
+        sys.stderr.flush()
+        return None
+
+def is_mostly_black(im, thresh=8):
+    try:
+        s = im.resize((32, 18)).convert('L')
+        px = list(s.getdata())
+        return (sum(px) / max(1, len(px))) < thresh
+    except Exception:
+        return False
+
 last_capture = 0
 interval = 1.0 / %d
+wayland_mode = prefer_wayland or bool(os.environ.get('WAYLAND_DISPLAY'))
 
 while True:
     now = time.time()
@@ -831,49 +1058,41 @@ while True:
         time.sleep(max(0.001, interval - (now - last_capture)))
         continue
     last_capture = time.time()
-    
+
     img = None
-    if sct:
+    if wayland_mode:
         try:
-            if sct.monitors:
-                monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-                sct_img = sct.grab(monitor)
-                img = Image.frombytes('RGB', sct_img.size, sct_img.bgra, 'raw', 'BGRX')
-            else:
-                raise Exception("sct.monitors list is empty")
-        except Exception as e:
-            sys.stderr.write(f"[Remote Capture Error] mss grab failed: {e}\n")
-            sys.stderr.flush()
-            pass
-    if not img:
-        try:
-            from PIL import ImageGrab
-            img = ImageGrab.grab()
-        except Exception as e:
-            sys.stderr.write(f"[Remote Capture Error] ImageGrab grab failed: {e}\n")
-            sys.stderr.flush()
-            pass
-    if not img:
-        try:
-            import subprocess
-            res = subprocess.run(['grim', '-'], capture_output=True)
-            if res.returncode == 0:
-                img = Image.open(io.BytesIO(res.stdout))
-            else:
-                sys.stderr.write(f"[Remote Capture Error] grim failed code {res.returncode}\n")
-                sys.stderr.flush()
+            img = try_grim()
         except Exception as e:
             sys.stderr.write(f"[Remote Capture Error] grim failed: {e}\n")
             sys.stderr.flush()
-            pass
-            
+    if not img:
+        img = try_mss()
+        # On Wayland, mss often returns a solid black X11/XWayland buffer — do not treat as success.
+        if img is not None and wayland_mode and is_mostly_black(img):
+            sys.stderr.write("[Remote Capture Error] discarding near-black mss frame on Wayland\n")
+            sys.stderr.flush()
+            img = None
+    if not img:
+        img = try_imagegrab()
+        if img is not None and wayland_mode and is_mostly_black(img):
+            sys.stderr.write("[Remote Capture Error] discarding near-black ImageGrab frame on Wayland\n")
+            sys.stderr.flush()
+            img = None
+    if not img and not wayland_mode:
+        try:
+            img = try_grim()
+        except Exception as e:
+            sys.stderr.write(f"[Remote Capture Error] grim failed: {e}\n")
+            sys.stderr.flush()
+
     if img:
         try:
             w, h = img.size
             buf = io.BytesIO()
             img.save(buf, format='JPEG', quality=%d)
             jpeg = buf.getvalue()
-            
+
             sys.stdout.buffer.write(w.to_bytes(2, 'big'))
             sys.stdout.buffer.write(h.to_bytes(2, 'big'))
             sys.stdout.buffer.write(len(jpeg).to_bytes(4, 'big'))
@@ -883,9 +1102,9 @@ while True:
             pass
     else:
         time.sleep(0.1)
-        
+
     time.sleep(0.015)
-`, display, fps, quality)
+`, dispEsc, prefer, fps, quality)
 	return base64.StdEncoding.EncodeToString([]byte(code))
 }
 
@@ -1339,33 +1558,25 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 	// Start SSH keepalive — detects silent network drops that TCP alone misses
 	go state.startSSHKeepalive(client, kaStop)
 
-	// Install remote deps asynchronously
-	verifyAndInstallDependencies(client, params.Password)
+	// Install remote deps (use effectivePassword so saved/encrypted passwords work with sudo)
+	verifyAndInstallDependencies(client, effectivePassword)
 
-	// Resolve Xauthority dynamically
-	xauthSess, err := client.NewSession()
-	var xauth string
-	if err == nil {
-		out, _ := xauthSess.Output("if [ -f /run/user/$(id -u)/gdm/Xauthority ]; then echo /run/user/$(id -u)/gdm/Xauthority; else echo ~/.Xauthority; fi")
-		xauth = strings.TrimSpace(string(out))
-		xauthSess.Close()
-	}
-	if xauth == "" {
-		if username == "root" {
-			xauth = "/root/.Xauthority"
-		} else {
-			xauth = fmt.Sprintf("/home/%s/.Xauthority", username)
-		}
-	}
+	gEnv := resolveRemoteGraphicalEnv(client, username)
+	ensureRemoteGrim(client, effectivePassword, gEnv.WaylandDisplay != "" || gEnv.SessionType == "wayland")
 	state.Lock()
-	state.remoteXauthority = xauth
+	state.remoteXauthority = gEnv.Xauthority
+	state.remoteWaylandDisplay = gEnv.WaylandDisplay
+	state.remoteXDGRuntimeDir = gEnv.XDGRuntimeDir
+	state.remoteSessionType = gEnv.SessionType
 	state.Unlock()
+
+	envPrefix := buildRemoteDisplayEnv(params.Display, gEnv.Xauthority, gEnv.WaylandDisplay, gEnv.XDGRuntimeDir)
 
 	// Verify pyautogui remote injection
 	chkSess, err := client.NewSession()
 	var inputEnabled bool
 	if err == nil {
-		chkCmd := fmt.Sprintf("DISPLAY=%s XAUTHORITY=%s python3 -c 'import pyautogui'", params.Display, xauth)
+		chkCmd := envPrefix + " python3 -c 'import pyautogui'"
 		if errRun := chkSess.Run(chkCmd); errRun == nil {
 			inputEnabled = true
 		}
@@ -1376,7 +1587,7 @@ func handleConnect(w http.ResponseWriter, r *http.Request) {
 		inSess, err := client.NewSession()
 		if err == nil {
 			b64Input := getRemoteInputCode()
-			runCmd := fmt.Sprintf("DISPLAY=%s XAUTHORITY=%s python3 -u -c \"import base64; exec(base64.b64decode('%s').decode())\"", params.Display, xauth, b64Input)
+			runCmd := fmt.Sprintf("%s python3 -u -c \"import base64; exec(base64.b64decode('%s').decode())\"", envPrefix, b64Input)
 			stdin, errIn := inSess.StdinPipe()
 			if errIn == nil {
 				state.Lock()
